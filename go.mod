@@ -4,7 +4,7 @@ go 1.26.8
 
 require (
 	github.com/BurntSushi/toml v1.6.0
-	github.com/alicebob/miniredis/v2 v2.40.0
+	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/dubinc/dub-go v0.24.0
 	github.com/go-playground/validator/v10 v10.30.6
 	github.com/gofiber/contrib/v3/otel v1.3.6
