@@ -2,8 +2,10 @@ package yellowcard
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -107,5 +109,23 @@ func TestGetAvailableBalance_NoUSD(t *testing.T) {
 
 	if _, err := a.GetAvailableBalance(context.Background()); err == nil {
 		t.Error("expected error when no USD account exists")
+	}
+}
+
+func TestSettlementInfo_RefundAddressOnlyWhenSet(t *testing.T) {
+	withRefund, err := json.Marshal(SettlementInfo{CryptoCurrency: CryptoCurrencyUSDC, CryptoNetwork: CryptoNetworkXLM, RefundAddress: "GTREASURY"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(withRefund), `"refundAddress":"GTREASURY"`) {
+		t.Errorf("refund address missing: %s", withRefund)
+	}
+
+	without, err := json.Marshal(SettlementInfo{CryptoCurrency: CryptoCurrencyUSDC, CryptoNetwork: CryptoNetworkXLM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(without), "refundAddress") {
+		t.Errorf("empty refund address sent: %s", without)
 	}
 }

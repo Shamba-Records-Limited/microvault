@@ -92,6 +92,7 @@ func TestProcessYellowCardEvent_Table(t *testing.T) {
 		{"refund failed", "", yellowcard.StatusRefundFailed, false, yellowcard.DisbursementFailed, false, false, true},
 		{"processing", "", yellowcard.StatusProcessing, false, yellowcard.DisbursementProcessing, false, false, false},
 		{"pending settlement", "", yellowcard.StatusPendingSettlement, false, yellowcard.DisbursementDirectSubmitted, false, false, false},
+		{"pending confirmation", "", yellowcard.StatusPendingConfirmation, false, yellowcard.DisbursementDirectSubmitted, false, false, false},
 		{"unknown status", "", "who-knows", false, "", false, false, false},
 	}
 	for _, c := range cases {

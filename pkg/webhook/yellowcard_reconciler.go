@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -13,6 +14,7 @@ type YellowCardInFlight struct {
 	SequenceID string
 	LoanID     string
 	PaymentID  string
+	UpdatedAt  time.Time
 }
 
 // YellowCardStore lists YellowCard payouts awaiting an outcome.
@@ -32,24 +34,27 @@ func (s *Service) WithYellowCardStore(store YellowCardStore) *Service {
 type YellowCardReconcilerConfig struct {
 	Interval    time.Duration
 	InFlightAge time.Duration
+	StuckAfter  time.Duration
 	BatchSize   int
 }
 
-// DefaultYellowCardReconcilerConfig polls every minute and re-reads payouts
-// with no outcome after 15 min.
+// DefaultYellowCardReconcilerConfig polls every minute, re-reads payouts with
+// no outcome after 15 min and alerts on those still unfinished after an hour.
 func DefaultYellowCardReconcilerConfig() YellowCardReconcilerConfig {
-	return YellowCardReconcilerConfig{Interval: time.Minute, InFlightAge: 15 * time.Minute, BatchSize: 50}
+	return YellowCardReconcilerConfig{Interval: time.Minute, InFlightAge: 15 * time.Minute, StuckAfter: time.Hour, BatchSize: 50}
 }
 
 // YellowCardReconciler applies the outcome of YellowCard payouts whose
 // webhook never arrived. It reads each payout back and applies only final
 // outcomes, through the same path as the webhook; payouts still in progress
 // are left for the webhook or the next pass, and refunds stay with the
-// RefundPoller.
+// RefundPoller. A payout unfinished past StuckAfter raises one ops alert per
+// status it is stuck in.
 type YellowCardReconciler struct {
-	svc *Service
-	cfg YellowCardReconcilerConfig
-	now func() time.Time
+	svc     *Service
+	cfg     YellowCardReconcilerConfig
+	now     func() time.Time
+	alerted map[string]string
 }
 
 // NewYellowCardReconciler builds a reconciler over a Service configured with
@@ -62,10 +67,13 @@ func NewYellowCardReconciler(svc *Service, cfg YellowCardReconcilerConfig) *Yell
 	if cfg.InFlightAge <= 0 {
 		cfg.InFlightAge = def.InFlightAge
 	}
+	if cfg.StuckAfter <= 0 {
+		cfg.StuckAfter = def.StuckAfter
+	}
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = def.BatchSize
 	}
-	return &YellowCardReconciler{svc: svc, cfg: cfg, now: time.Now}
+	return &YellowCardReconciler{svc: svc, cfg: cfg, now: time.Now, alerted: map[string]string{}}
 }
 
 // Run reconciles until ctx is cancelled.
@@ -92,11 +100,20 @@ func (r *YellowCardReconciler) Tick(ctx context.Context) {
 		slog.ErrorContext(ctx, "yellowcard reconciler: could not list in-flight payouts", slog.Any("error", err))
 		return
 	}
+	seen := make(map[string]bool, len(inFlight))
 	for _, f := range inFlight {
 		if ctx.Err() != nil {
 			return
 		}
+		seen[f.PaymentID] = true
 		r.reconcile(ctx, f)
+	}
+	if len(inFlight) < r.cfg.BatchSize {
+		for id := range r.alerted {
+			if !seen[id] {
+				delete(r.alerted, id)
+			}
+		}
 	}
 }
 
@@ -108,8 +125,10 @@ func (r *YellowCardReconciler) reconcile(ctx context.Context, f YellowCardInFlig
 		return
 	}
 	if !finalPayoutStatus(details.Status) {
+		r.alertIfStuck(ctx, f, details.Status)
 		return
 	}
+	delete(r.alerted, f.PaymentID)
 	seqID := f.SequenceID
 	if seqID == "" {
 		seqID = details.SequenceID
@@ -121,6 +140,16 @@ func (r *YellowCardReconciler) reconcile(ctx context.Context, f YellowCardInFlig
 		slog.ErrorContext(ctx, "yellowcard reconciler: could not apply payout outcome",
 			slog.String("loan_id", f.LoanID), slog.String("payment_id", f.PaymentID), slog.Any("error", err))
 	}
+}
+
+func (r *YellowCardReconciler) alertIfStuck(ctx context.Context, f YellowCardInFlight, status string) {
+	if f.UpdatedAt.IsZero() || r.now().Sub(f.UpdatedAt) < r.cfg.StuckAfter || r.alerted[f.PaymentID] == status {
+		return
+	}
+	r.alerted[f.PaymentID] = status
+	r.svc.alertOps(ctx, f.SequenceID, "YellowCard Payout Stuck",
+		fmt.Sprintf("Payment %s (loan %s) has been %s at YellowCard for over %s. Check it with YellowCard support.",
+			f.PaymentID, f.LoanID, status, r.cfg.StuckAfter))
 }
 
 // finalPayoutStatus reports a send status the reconciler may apply.

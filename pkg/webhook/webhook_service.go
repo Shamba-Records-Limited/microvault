@@ -260,7 +260,7 @@ func (s *Service) handleByStatus(ctx context.Context, seqID, paymentID, status s
 				Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not write the disbursement status")
 		}
 
-	case yellowcard.StatusPendingSettlement:
+	case yellowcard.StatusPendingSettlement, yellowcard.StatusPendingConfirmation:
 		// Direct settlement only: waiting for crypto payment. This is expected.
 		if err := s.disbursements.UpdateDisbursementStatus(ctx, seqID, yellowcard.DisbursementDirectSubmitted); err != nil {
 			return webhookErr("update_status").With("target_status", "direct_submitted").

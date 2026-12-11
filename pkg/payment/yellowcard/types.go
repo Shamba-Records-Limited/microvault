@@ -239,6 +239,9 @@ type SettlementInfo struct {
 	CryptoLocalRate float64 `json:"cryptoLocalRate,omitempty"`
 	// WalletTag is an optional memo/tag for chains that require one.
 	WalletTag string `json:"walletTag,omitempty"`
+	// RefundAddress is where YellowCard returns the crypto of a failed direct
+	// settlement. Without it YellowCard refunds nothing automatically.
+	RefundAddress string `json:"refundAddress,omitempty"`
 	// LnInvoice is the Lightning invoice, present only for Lightning settlements.
 	LnInvoice string `json:"lnInvoice,omitempty"`
 	// ExpiresAt is when this settlement quote/address expires, if applicable.
@@ -398,21 +401,22 @@ type APIError struct {
 // YellowCard payment event statuses (full lifecycle).
 // See: https://docs.yellowcard.engineering/docs/events-api
 const (
-	StatusCreated           = "created"
-	StatusPendingApproval   = "pending_approval"
-	StatusPendingSettlement = "pending_settlement" // Direct settlement only: awaiting crypto payment
-	StatusProcess           = "process"
-	StatusProcessing        = "processing"
-	StatusPendingLiquidity  = "pending_liquidity" // Fiat mode: low YC balance, auto-retries 2hrs
-	StatusPending           = "pending"
-	StatusComplete          = "complete"
-	StatusFailed            = "failed"
-	StatusExpired           = "expired"
-	StatusCancelled         = "cancelled"
-	StatusPendingRefund     = "pending_refund"
-	StatusRefundProcessing  = "refund_processing"
-	StatusRefunded          = "refunded"
-	StatusRefundFailed      = "refund_failed"
+	StatusCreated             = "created"
+	StatusPendingApproval     = "pending_approval"
+	StatusPendingSettlement   = "pending_settlement"   // Direct settlement only: awaiting crypto payment
+	StatusPendingConfirmation = "pending_confirmation" // Direct settlement only: crypto detected, amount being validated
+	StatusProcess             = "process"
+	StatusProcessing          = "processing"
+	StatusPendingLiquidity    = "pending_liquidity" // Fiat mode: low YC balance, auto-retries 2hrs
+	StatusPending             = "pending"
+	StatusComplete            = "complete"
+	StatusFailed              = "failed"
+	StatusExpired             = "expired"
+	StatusCancelled           = "cancelled"
+	StatusPendingRefund       = "pending_refund"
+	StatusRefundProcessing    = "refund_processing"
+	StatusRefunded            = "refunded"
+	StatusRefundFailed        = "refund_failed"
 )
 
 // Internal disbursement tracking statuses (our system, not YellowCard).
