@@ -56,8 +56,7 @@ where one copy can be fetched.
   duplicate or an error.
 - **`Document` holds the exact bytes pinned**, byte for byte: the record
   itself, or the provider's wrapper around it. Re-pinning those bytes on any
-  IPFS service reproduces the same CID, which is how pins survive a provider
-  going away. Never return re-encoded or pretty-printed JSON.
+  IPFS service reproduces the same CID, which is how pins survive. Never return re-encoded or pretty-printed JSON.
 - **Check what came back.** If the provider reports a content hash, compare it
   with `Record.SHA256` and fail on a mismatch. If it pins the bytes as they
   are, compute the CID locally and compare.
@@ -110,5 +109,5 @@ The general rules for contributing (branches, commits, lint, the CLA) are in
 ## Providers
 
 None yet. Nirium, a Stellar-ecosystem service that wraps each record in a
-signed receipt document, is planned first; a provider that pins the record
+signed receipt document, is planned first as the default; a provider that pins the record
 bytes as they are (Filebase or a Kubo node) may follow.
