@@ -1161,6 +1161,7 @@ func (h *USSDHandler) showLoanTerms(ctx context.Context, session *Session) (stri
 		return h.formatError(session.Language, "error"), nil
 	}
 	if terms == nil {
+		delete(session.Data, loanDisclosureKey)
 		session.CurrentMenu = "loan_confirm"
 		if err := h.sessionManager.SaveSession(ctx, session); err != nil {
 			return "", sessionSaveErr(session, err)
@@ -1171,9 +1172,15 @@ func (h *USSDHandler) showLoanTerms(ctx context.Context, session *Session) (stri
 	if cfg == nil {
 		return h.formatError(session.Language, "error"), nil
 	}
-	body := LoanTermsText(session.Language, cfg.Currency, float64(toInt64(session.Data["loan_amount_local"]))/100,
+	d := NewLoanDisclosure(session.Language, cfg.Currency, float64(toInt64(session.Data["loan_amount_local"]))/100,
 		cfg.DurationDays, time.Now(), *terms)
-	return "CON " + h.withNavHint(session, "loan_terms", body), nil
+	if err := setDisclosure(session, d); err != nil {
+		return "", err
+	}
+	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
+		return "", sessionSaveErr(session, err)
+	}
+	return "CON " + h.withNavHint(session, "loan_terms", d.Text), nil
 }
 
 // backToLoanTerms is the back step from confirmation. With no terms to
@@ -1276,6 +1283,7 @@ func (h *USSDHandler) submitLoan(ctx context.Context, session *Session) (string,
 	if h.userService == nil || h.loanService == nil {
 		return h.formatError(session.Language, "error"), nil
 	}
+	acceptedAt := time.Now().UTC()
 
 	// Get loan details from session.
 	duration := toInt(session.Data["loan_duration"])
@@ -1390,6 +1398,11 @@ func (h *USSDHandler) submitLoan(ctx context.Context, session *Session) (string,
 	// cash-pickup uses it for the SEP-10 child memo, and the disbursement
 	// pipeline uses it to ensure the on-chain identity exists before lending.
 	loanReq.ChildAccountIndex = accountIndex
+	loanReq.Language = session.Language
+	loanReq.AcceptedAt = acceptedAt
+	if loanReq.Disclosure, err = disclosureFrom(session); err != nil {
+		slog.WarnContext(ctx, "submitLoan: accepted disclosure unreadable, loan proceeds without it", slog.String("user_id", session.UserID), slog.Any("error", err))
+	}
 	go func() {
 		// Detached so the pipeline isn't cancelled when the USSD request
 		// context expires.

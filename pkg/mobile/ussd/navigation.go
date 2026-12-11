@@ -67,7 +67,7 @@ var navBackClears = map[string][]string{
 	"pin_change_confirm":   {"new_pin"},
 	"bio_edit":             {"bio_field"},
 	"payout_method":        {"loan_amount_local", "local_currency", "loan_duration", "repayment_schedule", "product_id"},
-	"loan_terms":           {"payout_method"},
+	"loan_terms":           {"payout_method", loanDisclosureKey},
 }
 
 // navFlowKeys are the in-flight keys discarded when a user jumps home. Anything
@@ -77,7 +77,7 @@ var navFlowKeys = []string{
 	"sq1_id", "sq1_answer", "sq2_id", "from_pin_manager",
 	"loan_amount_local", "local_currency", "loan_duration",
 	"repayment_schedule", "product_id", "payout_method",
-	"bio_field", productKey, productChoicesKey,
+	"bio_field", productKey, productChoicesKey, loanDisclosureKey,
 }
 
 // canGoBack reports whether the given menu accepts the back input for this

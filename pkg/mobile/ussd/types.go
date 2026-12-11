@@ -447,6 +447,13 @@ type LoanRequest struct {
 	City               string
 	AddressCountryCode string
 	ChildAccountIndex  uint32 // per-user Stellar derivation index for SEP-10 memo
+
+	// Language is the session language the borrower accepted in. AcceptedAt
+	// is when the PIN confirmed the loan. Disclosure is nil when no borrower
+	// policy was in force, so no terms screen was shown.
+	Language   string
+	AcceptedAt time.Time
+	Disclosure *LoanDisclosure
 }
 
 // LoanApproval contains the result of a loan eligibility check, including approval status and terms.

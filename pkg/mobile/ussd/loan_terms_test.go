@@ -81,3 +81,79 @@ func TestLoanTerms_SkippedWithoutAPolicy(t *testing.T) {
 		t.Fatalf("back with no terms step must not loop on the PIN screen, got %q", resp)
 	}
 }
+
+type capturingLoanService struct {
+	termsLoanService
+	got chan *LoanRequest
+}
+
+func (s capturingLoanService) RequestLoan(_ context.Context, req *LoanRequest) (any, error) {
+	s.got <- req
+	return req, nil
+}
+
+func borrowCapturing(t *testing.T, terms *LoanTerms, sess string, inputs ...string) *LoanRequest {
+	t.Helper()
+	h := newBorrowHarness(t)
+	got := make(chan *LoanRequest, 1)
+	h.loanService = capturingLoanService{termsLoanService: termsLoanService{LoanService: h.loanService, terms: terms}, got: got}
+	if resp := dial(t, h, sess, inputs...); !strings.HasPrefix(resp, "END ") {
+		t.Fatalf("expected the loan to be submitted, got %q", resp)
+	}
+	select {
+	case req := <-got:
+		return req
+	case <-time.After(2 * time.Second):
+		t.Fatal("RequestLoan was not called")
+		return nil
+	}
+}
+
+func TestLoanTerms_AcceptedDisclosureReachesTheRequest(t *testing.T) {
+	before := time.Now().UTC()
+	req := borrowCapturing(t, &policyTerms, "t3", "", "1", "2000", "1", "1234")
+
+	if req.Disclosure == nil {
+		t.Fatal("disclosure missing from the loan request")
+	}
+	d := req.Disclosure
+	if !strings.Contains(d.Text, "Interest up to 36%/yr") || !strings.Contains(d.Text, "1. Accept") {
+		t.Errorf("disclosure text = %q", d.Text)
+	}
+	if d.Template != DisclosureTemplate("en") || d.Language != "en" || req.Language != "en" {
+		t.Errorf("template %q language %q/%q", d.Template, d.Language, req.Language)
+	}
+	if d.MaxRepaymentLocal <= 2000_00 {
+		t.Errorf("max repayment = %d cents, want above the principal", d.MaxRepaymentLocal)
+	}
+	if d.DueDate.IsZero() || req.AcceptedAt.Before(before) {
+		t.Errorf("due %v accepted %v", d.DueDate, req.AcceptedAt)
+	}
+}
+
+func TestLoanTerms_NoPolicyMeansNoDisclosure(t *testing.T) {
+	req := borrowCapturing(t, nil, "t4", "", "1", "2000", "1234")
+	if req.Disclosure != nil {
+		t.Errorf("no policy, yet disclosure %+v", req.Disclosure)
+	}
+	if req.AcceptedAt.IsZero() {
+		t.Error("accepted_at missing")
+	}
+}
+
+func TestNewLoanDisclosure_FiguresMatchTheText(t *testing.T) {
+	d := NewLoanDisclosure("en", "KES", 5_000, 30, time.Date(2026, 10, 28, 15, 0, 0, 0, time.UTC), policyTerms)
+	if d.MaxRepaymentLocal != 5151_00 {
+		t.Errorf("max repayment = %d, want 515100", d.MaxRepaymentLocal)
+	}
+	if want := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC); !d.DueDate.Equal(want) {
+		t.Errorf("due = %v, want %v", d.DueDate, want)
+	}
+}
+
+func TestDisclosureTemplate_DiffersByLanguage(t *testing.T) {
+	en, sw := DisclosureTemplate("en"), DisclosureTemplate("sw")
+	if en == sw || !strings.HasPrefix(en, "loan_terms/en/") {
+		t.Errorf("en %q sw %q", en, sw)
+	}
+}
