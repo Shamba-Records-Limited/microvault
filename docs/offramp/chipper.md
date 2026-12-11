@@ -199,3 +199,5 @@ Stellar testnet with Circle USDC.
 - [Payment Relay](../relay/README.md), route-first quoting and the Chipper rate
   source.
 - [yellowcard.md](./yellowcard.md): the provider it competes with.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

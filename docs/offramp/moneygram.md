@@ -244,3 +244,5 @@ separate, looser bound used for rate validation.
   other direction: a borrower repaying a loan with cash at an agent counter.
 - [Soroban / Vault](../soroban/vault.md): the borrow and repay calls the
   off-ramp triggers on-chain.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

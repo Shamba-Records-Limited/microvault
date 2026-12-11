@@ -343,7 +343,7 @@ It also follows the exit grace period:
 
 ## Admin UI
 
-`microvault-credit/internal/admin` (Fiber + templ + HTMX), extending the
+The credit engine's admin process (Fiber + templ + HTMX), extending the
 existing shape rather than a new bring-up. Three screens:
 
 - **Counterparties** (`handlers/counterparties.go`) — list with a
@@ -425,5 +425,7 @@ but with only a static flash message, never dynamic text, in the URL.
 
 - **Code references** are clickable links to the file (the function name is
   given alongside, since links resolve to the file, not the line). Links
-  into `microvault-credit` point at the sibling credit module, which owns
+  into the credit engine point at the sibling credit module, which owns
   the admin process and the on-chain-writer/rescreen-sweep tickers.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

@@ -496,3 +496,5 @@ loan surface into the USSD handler.
   `ussd.PINService`.
 - [`docs/offramp/README.md`](../offramp/README.md), the off-ramp area doc
   (settlement modes, webhook state machine, provider overrides).
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

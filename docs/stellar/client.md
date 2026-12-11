@@ -308,3 +308,5 @@ tests fast, set a tiny `PollInterval` (the poll tests use a millisecond).
   error codes the Vault client calls into.
 - [docs/offramp](../offramp/README.md), how the off-ramp adapters use `SendUSDC`
   and the trustline checks to deliver funds.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

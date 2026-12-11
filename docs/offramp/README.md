@@ -109,3 +109,5 @@ shape (interactive SEP-24, driven by a poller rather than webhooks), see
   and pollers. The off-ramp exposes interfaces that a host loan
   service implements. That service owns the loan database and lifecycle and is
   out of scope here.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

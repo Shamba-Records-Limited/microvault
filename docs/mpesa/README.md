@@ -80,7 +80,7 @@ Only a subset has a consumer:
 ## Collection: STK push repayment
 
 The dominant repayment path. `MpesaCollectionAdapter.Prompt`
-([`mpesa_collection_adapter.go`](../../../microvault-credit/internal/credit/adapters/mpesa_collection_adapter.go))
+(`mpesa_collection_adapter.go` in the credit engine)
 pushes a prompt via `Client.Express`, then hands the checkout off to a poller
 rather than trusting the callback alone:
 
@@ -253,7 +253,7 @@ with `MpesaConfig.DarajaCallbackURL(...)` from the start.
 `MpesaConfig.SettlementMode` decides how KES collected on the paybill
 becomes USDC. `"otc"` — the only implemented mode — means a desk converts
 the float and deposits USDC to treasury by hand;
-[`cmd/mpesa-settle`](../../../microvault-credit/cmd/mpesa-settle) then
+the credit engine's `mpesa-settle` command then
 executes the on-chain `repay_for` leg once that's confirmed out-of-band.
 Amount and borrower address come from the loan row, never a command-line
 argument, since this command moves real money on-chain. `"provider_sweep"`
@@ -358,5 +358,7 @@ worth knowing beyond their doc comments:
   cents) — Daraja's own constraint, not this codebase's choice.
 - **Code references** are clickable links to the file (the function name is
   given alongside, since links resolve to the file, not the line). Links
-  into `microvault-credit` point at the sibling credit module, which owns
+  into the credit engine point at the sibling credit module, which owns
   the loan database and the actual STK/collection consumer.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

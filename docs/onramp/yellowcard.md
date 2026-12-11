@@ -82,3 +82,5 @@ webhooks `RECEIVE.*` and `CONVERT.*`.
 - [On-ramp overview](./README.md)
 - [YellowCard off-ramp](../offramp/yellowcard.md): the same client's payout
   direction, webhook vocabulary and signing.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

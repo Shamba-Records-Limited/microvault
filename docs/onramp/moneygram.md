@@ -25,8 +25,8 @@ backwards](#why-a-deposit-is-not-a-withdrawal-backwards).
 
 Three files carry most of the weight:
 
-- [`loan_service_adapter.go`](../../../microvault-credit/internal/credit/adapters/loan_service_adapter.go)
-  (credit module), `InitiateRepayment` and `runRepaymentInitiation`: quoting,
+- `loan_service_adapter.go`
+  (credit engine), `InitiateRepayment` and `runRepaymentInitiation`: quoting,
   the corridor gate, and opening the SEP-24 deposit.
 - [`pkg/services/mgpoller/deposit.go`](../../pkg/services/mgpoller/deposit.go):
   `DepositDriver`, the whole cash-in state machine.
@@ -274,8 +274,8 @@ deposit answers it with evidence.
 
 ## State columns
 
-All on `loans`, in the credit module's
-[`loan.go`](../../../microvault-credit/internal/credit/app/models/loan.go).
+All on `loans`, in the credit engine's
+`loan.go`.
 
 | Column | Purpose |
 |---|---|
@@ -371,3 +371,5 @@ defaults in place rather than config restating them.
   direction: SEP-24 withdrawal, treasury send, and refund settlement.
 - [Soroban / Vault](../soroban/vault.md), `repay_for`, the call this rail
   triggers on-chain.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

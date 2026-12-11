@@ -134,3 +134,5 @@ credentials to settle:
   encryption).
 - [M-Pesa](../mpesa/README.md), the sibling rail this one mirrors.
 - [Mobile](../mobile/README.md), the USSD repay menu.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).
