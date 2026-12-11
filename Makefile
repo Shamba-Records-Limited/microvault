@@ -42,20 +42,20 @@ help:
 
 # Migration commands
 migrate-up:
-	@go run cmd/migrate/main.go up
+	@go run ./cmd/migrate up
 
 migrate-down:
-	@go run cmd/migrate/main.go down
+	@go run ./cmd/migrate down
 
 migrate-version:
-	@go run cmd/migrate/main.go version
+	@go run ./cmd/migrate version
 
 migrate-force:
 ifndef V
 	@echo "Error: Version number required. Usage: make migrate-force V=3"
 	@exit 1
 endif
-	@go run cmd/migrate/main.go force $(V)
+	@go run ./cmd/migrate force $(V)
 
 # Build commands
 build: build-core build-migrate
@@ -63,17 +63,17 @@ build: build-core build-migrate
 
 build-core:
 	@echo "Building core application..."
-	@go build -o bin/microvault cmd/microvault/main.go
+	@go build -o bin/microvault ./cmd/microvault
 	@echo "Build complete: bin/microvault"
 
 build-migrate:
 	@echo "Building migration CLI..."
-	@go build -o bin/migrate cmd/migrate/main.go
+	@go build -o bin/migrate ./cmd/migrate
 	@echo "Build complete: bin/migrate"
 
 # Run commands
 run:
-	@go run cmd/microvault/main.go
+	@go run ./cmd/microvault
 
 # Docker commands
 up:
