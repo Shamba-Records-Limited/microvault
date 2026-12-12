@@ -190,6 +190,28 @@ func TestAcceptance_Validate(t *testing.T) {
 	}
 }
 
+func TestRepayment_LocalAmountIsOptionalAsAPair(t *testing.T) {
+	p := samplePayment()
+	p.Amount.Local, p.Amount.Currency = 0, ""
+	r, err := NewRepayment("MV7Q2K9XA", Link{}, p, true, digester(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Seal(); err != nil {
+		t.Errorf("repayment without a local amount rejected: %v", err)
+	}
+	r.Currency = "KES"
+	_, err = r.Seal()
+	requireCode(t, err, pkgErrors.CodeInvalidRecord)
+
+	d, err := NewDisbursement("MV7Q2K9XA", Link{}, p, digester(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.Seal()
+	requireCode(t, err, pkgErrors.CodeInvalidRecord)
+}
+
 func TestPayment_Validate(t *testing.T) {
 	cases := map[string]func(*Repayment){
 		"first with prev": func(r *Repayment) { r.Seq = 0; r.Prev = strings.Repeat("a", 64) },

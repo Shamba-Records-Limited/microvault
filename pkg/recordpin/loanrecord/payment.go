@@ -29,7 +29,8 @@ type Repayment struct {
 	Header
 	// Rail is the collection provider, e.g. "mpesa".
 	Rail string `json:"rail"`
-	// AmountLocal is in minor units of Currency.
+	// AmountLocal is in minor units of Currency. Both are empty when the rail
+	// does not report the local amount; AmountUSDCStroops always applies.
 	AmountLocal       int64  `json:"amountLocal"`
 	Currency          string `json:"currency"`
 	AmountUSDCStroops int64  `json:"amountUsdcStroops"`
@@ -93,7 +94,7 @@ func NewRepayment(loanReference string, link Link, p Payment, settlesLoan bool, 
 func (r Disbursement) Validate() error {
 	const v = DisbursementVersion
 	return validatePayment(v, r.Header, r.Rail, Money{Local: r.AmountLocal, Currency: r.Currency, USDCStroops: r.AmountUSDCStroops},
-		r.PaymentRefDigest, r.VaultTxHash, "disbursedAt", r.DisbursedAt)
+		false, r.PaymentRefDigest, r.VaultTxHash, "disbursedAt", r.DisbursedAt)
 }
 
 // Seal validates and encodes the record.
@@ -108,7 +109,7 @@ func (r Disbursement) Seal() (Sealed, error) {
 func (r Repayment) Validate() error {
 	const v = RepaymentVersion
 	return validatePayment(v, r.Header, r.Rail, Money{Local: r.AmountLocal, Currency: r.Currency, USDCStroops: r.AmountUSDCStroops},
-		r.PaymentRefDigest, r.VaultTxHash, "paidAt", r.PaidAt)
+		true, r.PaymentRefDigest, r.VaultTxHash, "paidAt", r.PaidAt)
 }
 
 // Seal validates and encodes the record.
@@ -119,11 +120,11 @@ func (r Repayment) Seal() (Sealed, error) {
 	return seal(RepaymentVersion, r.Seq, r)
 }
 
-func validatePayment(v string, h Header, rail string, m Money, digest, txHash, atField, at string) error {
+func validatePayment(v string, h Header, rail string, m Money, localOptional bool, digest, txHash, atField, at string) error {
 	for _, err := range []error{
 		h.validate(v),
 		validateRail(v, rail),
-		m.validate(v),
+		m.validate(v, localOptional),
 		validateDigest(v, digest),
 		validateTxHash(v, "vaultTxHash", txHash),
 		validateTimestamp(v, atField, at),

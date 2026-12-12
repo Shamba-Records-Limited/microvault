@@ -148,8 +148,13 @@ type Money struct {
 	USDCStroops int64
 }
 
-func (m Money) validate(version string) error {
+func (m Money) validate(version string, localOptional bool) error {
 	switch {
+	case localOptional && m.Local == 0 && m.Currency == "":
+		if m.USDCStroops <= 0 {
+			return invalid(version, "USDC amount must be positive")
+		}
+		return nil
 	case m.Local <= 0:
 		return invalid(version, "local amount must be positive")
 	case !currencyPattern.MatchString(m.Currency):

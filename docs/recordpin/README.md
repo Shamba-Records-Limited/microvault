@@ -60,7 +60,8 @@ repayment, due date and the accept time.
 **Disbursement and Repayment** add the rail (`yellowcard`, `mpesa`, ...), the
 local amount in minor units, the currency, the USDC amount in stroops, a digest
 of the provider's payment reference, the vault transaction hash and the time.
-A repayment also says whether it closed the loan.
+A repayment also says whether it closed the loan, and leaves the local amount
+and currency empty when its rail does not report them.
 
 **Payment references are digested.** `loanrecord.RefDigester` keys an
 HMAC-SHA256 with `RECORD_PINNING_REF_KEY` over the loan reference and the
