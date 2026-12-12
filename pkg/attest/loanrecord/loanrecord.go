@@ -4,11 +4,11 @@
 // A loan's records form a chain. Each carries its position (seq) and the
 // SHA-256 of the record before it (prev), so a missing or altered record
 // breaks every hash after it. Each also carries a random nonce, so a record
-// cannot be rebuilt from guessed values and matched against its pinned hash.
+// cannot be rebuilt from guessed values and matched against its attested hash.
 //
 // Records hold no phone number, name, national ID or user ID. Provider
 // payment references appear only as keyed digests. The encoded bytes are
-// what gets stored and handed out; only their hash is pinned.
+// what gets stored and handed out; only their hash is attested.
 package loanrecord
 
 import (
@@ -23,12 +23,12 @@ import (
 
 	"github.com/samber/oops"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/attest"
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
-	"github.com/Shamba-Records-Limited/microvault/pkg/recordpin"
 )
 
 // Record format versions. A version changes whenever a field is added,
-// removed or reinterpreted. Each is also the tag its records are pinned under.
+// removed or reinterpreted. Each is also the tag its records are attested under.
 const (
 	AcceptanceVersion   = "microvault-loan-acceptance-v1"
 	DisbursementVersion = "microvault-loan-disbursement-v1"
@@ -85,7 +85,7 @@ func (h Header) validate(version string) error {
 		return invalid(version, "negative seq")
 	case h.Seq == 0 && h.Prev != "":
 		return invalid(version, "the first record has no prev")
-	case h.Seq > 0 && !recordpin.IsSHA256(h.Prev):
+	case h.Seq > 0 && !attest.IsSHA256(h.Prev):
 		return invalid(version, "prev is not a SHA-256")
 	case len(h.Nonce) < 16:
 		return invalid(version, "nonce missing or too short")
@@ -93,12 +93,12 @@ func (h Header) validate(version string) error {
 	return nil
 }
 
-// Sealed is an encoded record: the bytes to store and the hash to pin.
+// Sealed is an encoded record: the bytes to store and the hash to attest.
 type Sealed struct {
 	Version string
 	Seq     int
 	Bytes   []byte
-	Record  recordpin.Record
+	Record  attest.Record
 }
 
 func seal(version string, seq int, v any) (Sealed, error) {
@@ -106,7 +106,7 @@ func seal(version string, seq int, v any) (Sealed, error) {
 	if err != nil {
 		return Sealed{}, recordErr(version).Code(pkgErrors.CodeEncodeFailed).Wrap(err)
 	}
-	return Sealed{Version: version, Seq: seq, Bytes: raw, Record: recordpin.NewRecord(raw, version)}, nil
+	return Sealed{Version: version, Seq: seq, Bytes: raw, Record: attest.NewRecord(raw, version)}, nil
 }
 
 // RefDigester turns a provider payment reference into a keyed digest, so a
@@ -120,8 +120,8 @@ type RefDigester struct {
 func NewRefDigester(hexKey string) (*RefDigester, error) {
 	key, err := hex.DecodeString(strings.TrimSpace(hexKey))
 	if err != nil || len(key) < minRefKeyBytes {
-		return nil, oops.In(pkgErrors.DomainRecordPinning).Code(pkgErrors.CodeInvalidConfig).
-			Errorf("RECORD_PINNING_REF_KEY must be hex of at least %d bytes", minRefKeyBytes)
+		return nil, oops.In(pkgErrors.DomainAttestation).Code(pkgErrors.CodeInvalidConfig).
+			Errorf("ATTESTATION_REF_KEY must be hex of at least %d bytes", minRefKeyBytes)
 	}
 	return &RefDigester{key: key}, nil
 }
@@ -173,14 +173,14 @@ func validateRail(version, rail string) error {
 }
 
 func validateTxHash(version, field, hash string) error {
-	if hash != "" && !recordpin.IsSHA256(hash) {
+	if hash != "" && !attest.IsSHA256(hash) {
 		return invalid(version, "%s is not a lowercase hex transaction hash", field)
 	}
 	return nil
 }
 
 func validateDigest(version, digest string) error {
-	if digest != "" && !recordpin.IsSHA256(digest) {
+	if digest != "" && !attest.IsSHA256(digest) {
 		return invalid(version, "payment reference digest is not a SHA-256")
 	}
 	return nil
@@ -202,5 +202,5 @@ func invalid(version, format string, args ...any) error {
 }
 
 func recordErr(version string) oops.OopsErrorBuilder {
-	return oops.In(pkgErrors.DomainRecordPinning).With("record_version", version)
+	return oops.In(pkgErrors.DomainAttestation).With("record_version", version)
 }

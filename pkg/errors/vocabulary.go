@@ -74,9 +74,9 @@ const (
 	// compliance failures without matching on message text.
 	DomainCompliance = "compliance"
 
-	// DomainRecordPinning covers loan records and the providers that pin
+	// DomainAttestation covers loan records and the providers that attest
 	// their hashes.
-	DomainRecordPinning = "record_pinning"
+	DomainAttestation = "attestation"
 )
 
 // Codes are machine-readable failure identifiers, passed to oops.Code. They are

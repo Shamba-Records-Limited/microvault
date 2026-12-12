@@ -1,4 +1,4 @@
-package recordpin
+package attest
 
 import (
 	"context"
@@ -12,17 +12,17 @@ import (
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
 )
 
-// Pinner pins record hashes on one provider.
-type Pinner interface {
+// Attester attests record hashes on one provider.
+type Attester interface {
 	// Name identifies the provider, e.g. "nirium".
 	Name() string
-	// Pin pins r's hash and returns the provider's receipt. It sends nothing
+	// Attest attests r's hash and returns the provider's receipt. It sends nothing
 	// but r.SHA256, r.Tag and the provider's own signature, makes one
 	// attempt, and is safe to call again for the same record.
-	Pin(ctx context.Context, r Record) (Pinned, error)
+	Attest(ctx context.Context, r Record) (Attestation, error)
 }
 
-// Record is what a provider pins: a record's hash and tag, never its bytes.
+// Record is what a provider attests: a record's hash and tag, never its bytes.
 type Record struct {
 	SHA256 string
 	Tag    string
@@ -37,24 +37,24 @@ func NewRecord(canonical []byte, tag string) Record {
 // Validate rejects a malformed hash or an empty tag.
 func (r Record) Validate() error {
 	if !IsSHA256(r.SHA256) {
-		return oops.In(pkgErrors.DomainRecordPinning).Code(pkgErrors.CodeInvalidRecord).
+		return oops.In(pkgErrors.DomainAttestation).Code(pkgErrors.CodeInvalidRecord).
 			Errorf("record hash is not a lowercase hex SHA-256")
 	}
 	if strings.TrimSpace(r.Tag) == "" {
-		return oops.In(pkgErrors.DomainRecordPinning).Code(pkgErrors.CodeInvalidRecord).
+		return oops.In(pkgErrors.DomainAttestation).Code(pkgErrors.CodeInvalidRecord).
 			Errorf("record has no tag")
 	}
 	return nil
 }
 
-// Pinned is one provider's receipt for a pinned hash.
-type Pinned struct {
+// Attestation is one provider's receipt for a attested hash.
+type Attestation struct {
 	Provider string
-	// CID locates the pinned receipt on IPFS.
+	// CID locates the attestation receipt on IPFS.
 	CID string
 	// Signer is the public key that signed the hash.
-	Signer   string
-	PinnedAt time.Time
+	Signer     string
+	AttestedAt time.Time
 }
 
 // IsSHA256 reports whether s is a lowercase hex SHA-256.

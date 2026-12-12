@@ -1,4 +1,4 @@
-// Package nirium pins record hashes with Nirium Audit Trail.
+// Package nirium attests record hashes with Nirium Audit Trail.
 //
 // The platform signs "nirium-audit-v1:<record sha256>" with its own Stellar
 // Ed25519 record key and sends only the hash, the tag and the signature to a
@@ -20,8 +20,8 @@ import (
 	"github.com/samber/oops"
 	"github.com/stellar/go-stellar-sdk/keypair"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/attest"
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
-	"github.com/Shamba-Records-Limited/microvault/pkg/recordpin"
 )
 
 // ProviderName is the name the provider is selected and recorded under.
@@ -37,7 +37,7 @@ const (
 	maxBodyBytes   = 64 << 10
 )
 
-var _ recordpin.Pinner = (*Pinner)(nil)
+var _ attest.Attester = (*Attester)(nil)
 
 // Config configures the provider.
 type Config struct {
@@ -50,25 +50,25 @@ type Config struct {
 	SecretKey string
 	// Mainnet is true when the platform runs on the public network.
 	Mainnet bool
-	// AllowMainnet must be set to pin on mainnet.
+	// AllowMainnet must be set to attest on mainnet.
 	AllowMainnet bool
 	// HTTPClient is optional; its zero value uses a client with a 10 s timeout.
 	HTTPClient *http.Client
 }
 
-// Pinner satisfies recordpin.Pinner through a Nirium node.
-type Pinner struct {
+// Attester satisfies attest.Attester through a Nirium node.
+type Attester struct {
 	baseURL string
 	kp      *keypair.Full
 	client  *http.Client
 	now     func() time.Time
 }
 
-// New validates the configuration and returns a Pinner.
-func New(cfg Config) (*Pinner, error) {
+// New validates the configuration and returns a Attester.
+func New(cfg Config) (*Attester, error) {
 	if cfg.Mainnet && !cfg.AllowMainnet {
 		return nil, niriumErr("new").Code(pkgErrors.CodeInvalidConfig).
-			Errorf("pinning on mainnet needs RECORD_PINNING_ALLOW_MAINNET=true")
+			Errorf("attesting on mainnet needs ATTESTATION_ALLOW_MAINNET=true")
 	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if base == "" {
@@ -91,15 +91,15 @@ func New(cfg Config) (*Pinner, error) {
 	if client == nil {
 		client = &http.Client{Timeout: defaultTimeout}
 	}
-	return &Pinner{baseURL: base, kp: kp, client: client, now: time.Now}, nil
+	return &Attester{baseURL: base, kp: kp, client: client, now: time.Now}, nil
 }
 
 // Name is the provider name.
-func (p *Pinner) Name() string { return ProviderName }
+func (p *Attester) Name() string { return ProviderName }
 
 // Signer returns the record key's public address, for publishing next to the
 // product so borrowers and lenders know which key to trust.
-func (p *Pinner) Signer() string { return p.kp.Address() }
+func (p *Attester) Signer() string { return p.kp.Address() }
 
 type agentBlock struct {
 	ID        string `json:"id"`
@@ -118,17 +118,17 @@ type logResponse struct {
 	AttestedBy string `json:"attestedBy"`
 }
 
-// Pin signs the record's hash and pins it. Only the hash, the tag and the
+// Attest signs the record's hash and attests it. Only the hash, the tag and the
 // signature are sent. It makes one attempt.
-func (p *Pinner) Pin(ctx context.Context, rec recordpin.Record) (recordpin.Pinned, error) {
-	const op = "pin"
+func (p *Attester) Attest(ctx context.Context, rec attest.Record) (attest.Attestation, error) {
+	const op = "attest"
 	if err := rec.Validate(); err != nil {
-		return recordpin.Pinned{}, err
+		return attest.Attestation{}, err
 	}
 
 	sig, err := p.kp.Sign([]byte(statementLabel + rec.SHA256))
 	if err != nil {
-		return recordpin.Pinned{}, niriumErr(op).Code(pkgErrors.CodeEncodeFailed).Wrapf(err, "sign record hash")
+		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeEncodeFailed).Wrapf(err, "sign record hash")
 	}
 	body, err := json.Marshal(logRequest{
 		Hash: rec.SHA256,
@@ -140,47 +140,47 @@ func (p *Pinner) Pin(ctx context.Context, rec recordpin.Record) (recordpin.Pinne
 		},
 	})
 	if err != nil {
-		return recordpin.Pinned{}, niriumErr(op).Code(pkgErrors.CodeEncodeFailed).Wrap(err)
+		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeEncodeFailed).Wrap(err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/api/audit/log", bytes.NewReader(body))
 	if err != nil {
-		return recordpin.Pinned{}, niriumErr(op).Code(pkgErrors.CodeBuildFailed).Wrap(err)
+		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeBuildFailed).Wrap(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return recordpin.Pinned{}, niriumErr(op).Code(pkgErrors.CodeTransportFailed).Wrap(err)
+		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeTransportFailed).Wrap(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if err != nil {
-		return recordpin.Pinned{}, niriumErr(op).Code(pkgErrors.CodeTransportFailed).Wrap(err)
+		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeTransportFailed).Wrap(err)
 	}
 	if err := classifyStatus(op, resp.StatusCode, respBody); err != nil {
-		return recordpin.Pinned{}, err
+		return attest.Attestation{}, err
 	}
 
 	var out logResponse
 	if err := json.Unmarshal(respBody, &out); err != nil {
-		return recordpin.Pinned{}, niriumErr(op).Code(pkgErrors.CodeDecodeFailed).Wrapf(err, "decode audit/log response")
+		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeDecodeFailed).Wrapf(err, "decode audit/log response")
 	}
 	if out.CID == "" {
-		return recordpin.Pinned{}, niriumErr(op).Code(pkgErrors.CodeIncompleteResponse).Errorf("audit/log returned no cid")
+		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeIncompleteResponse).Errorf("audit/log returned no cid")
 	}
 	// The node must confirm our key, or the receipt doesn't say who signed.
 	if out.AttestedBy != p.kp.Address() {
-		return recordpin.Pinned{}, niriumErr(op).Code(pkgErrors.CodeIncompleteResponse).
+		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeIncompleteResponse).
 			With("attested_by", out.AttestedBy).
 			Errorf("audit/log did not confirm the record key's signature")
 	}
-	return recordpin.Pinned{
-		Provider: ProviderName,
-		CID:      out.CID,
-		Signer:   p.kp.Address(),
-		PinnedAt: p.now().UTC(),
+	return attest.Attestation{
+		Provider:   ProviderName,
+		CID:        out.CID,
+		Signer:     p.kp.Address(),
+		AttestedAt: p.now().UTC(),
 	}, nil
 }
 
@@ -210,5 +210,5 @@ func truncate(b []byte) string {
 }
 
 func niriumErr(op string) oops.OopsErrorBuilder {
-	return oops.In(pkgErrors.DomainRecordPinning).Tags(ProviderName).With(pkgErrors.AttrOperation, op)
+	return oops.In(pkgErrors.DomainAttestation).Tags(ProviderName).With(pkgErrors.AttrOperation, op)
 }

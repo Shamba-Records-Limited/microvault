@@ -137,6 +137,6 @@ func validatePayment(v string, h Header, rail string, m Money, localOptional boo
 }
 
 func missingDigester(version string) error {
-	return oops.In(pkgErrors.DomainRecordPinning).With("record_version", version).
+	return oops.In(pkgErrors.DomainAttestation).With("record_version", version).
 		Code(pkgErrors.CodeMissingDependency).Errorf("a payment record needs a reference digester")
 }

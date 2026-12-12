@@ -11,10 +11,10 @@ import (
 	"github.com/stellar/go-stellar-sdk/keypair"
 )
 
-// TestSandboxPin pins a sample record's hash on Nirium testnet.
-// Run by hand: go test -tags nirium_sandbox -run Sandbox -v ./pkg/recordpin/nirium/
+// TestSandboxAttest attests a sample record's hash on Nirium testnet.
+// Run by hand: go test -tags nirium_sandbox -run Sandbox -v ./pkg/attest/nirium/
 // NIRIUM_RECORD_SECRET_KEY is optional; a throwaway key is used without it.
-func TestSandboxPin(t *testing.T) {
+func TestSandboxAttest(t *testing.T) {
 	seed := os.Getenv("NIRIUM_RECORD_SECRET_KEY")
 	if seed == "" {
 		kp, err := keypair.Random()
@@ -30,7 +30,7 @@ func TestSandboxPin(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	rec := testRecord()
-	got, err := p.Pin(ctx, rec)
+	got, err := p.Attest(ctx, rec)
 	if err != nil {
 		t.Fatal(err)
 	}

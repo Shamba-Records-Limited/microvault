@@ -1,7 +1,7 @@
 package ussd
 
 import (
-	"github.com/Shamba-Records-Limited/microvault/pkg/recordpin/loanrecord"
+	"github.com/Shamba-Records-Limited/microvault/pkg/attest/loanrecord"
 )
 
 // AcceptanceFor builds the acceptance record for a loan request once its loan

@@ -15,14 +15,14 @@ import (
 	"github.com/samber/oops"
 	"github.com/stellar/go-stellar-sdk/keypair"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/attest"
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
-	"github.com/Shamba-Records-Limited/microvault/pkg/recordpin"
 )
 
 const testTag = "microvault-loan-acceptance-v1"
 
-func testRecord() recordpin.Record {
-	return recordpin.NewRecord([]byte(`{"version":"microvault-loan-acceptance-v1","loanReference":"MV7Q2K9XA"}`), testTag)
+func testRecord() attest.Record {
+	return attest.NewRecord([]byte(`{"version":"microvault-loan-acceptance-v1","loanReference":"MV7Q2K9XA"}`), testTag)
 }
 
 func newKey(t *testing.T) *keypair.Full {
@@ -72,7 +72,7 @@ func okReply(w http.ResponseWriter, req logRequest) {
 	})
 }
 
-func newPinner(t *testing.T, url string, kp *keypair.Full) *Pinner {
+func newAttester(t *testing.T, url string, kp *keypair.Full) *Attester {
 	t.Helper()
 	p, err := New(Config{BaseURL: url, SecretKey: kp.Seed()})
 	if err != nil {
@@ -81,7 +81,7 @@ func newPinner(t *testing.T, url string, kp *keypair.Full) *Pinner {
 	return p
 }
 
-func TestPinSuccess(t *testing.T) {
+func TestAttestSuccess(t *testing.T) {
 	var calls atomic.Int32
 	var sent logRequest
 	srv := node(t, &calls, func(w http.ResponseWriter, req logRequest) {
@@ -92,8 +92,8 @@ func TestPinSuccess(t *testing.T) {
 	kp := newKey(t)
 	rec := testRecord()
 
-	p := newPinner(t, srv.URL, kp)
-	got, err := p.Pin(context.Background(), rec)
+	p := newAttester(t, srv.URL, kp)
+	got, err := p.Attest(context.Background(), rec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestPinSuccess(t *testing.T) {
 		t.Errorf("sent hash %s tag %s, want %s %s", sent.Hash, sent.Tag, rec.SHA256, testTag)
 	case got.Signer != kp.Address() || p.Signer() != kp.Address():
 		t.Errorf("signer = %s, want %s", got.Signer, kp.Address())
-	case got.CID == "" || got.Provider != ProviderName || p.Name() != ProviderName || got.PinnedAt.IsZero():
+	case got.CID == "" || got.Provider != ProviderName || p.Name() != ProviderName || got.AttestedAt.IsZero():
 		t.Errorf("receipt = %+v", got)
 	}
 	if calls.Load() != 1 {
@@ -110,17 +110,17 @@ func TestPinSuccess(t *testing.T) {
 	}
 }
 
-func TestPinRepeatedCallIsStable(t *testing.T) {
+func TestAttestRepeatedCallIsStable(t *testing.T) {
 	var calls atomic.Int32
 	srv := node(t, &calls, okReply)
 	defer srv.Close()
-	p := newPinner(t, srv.URL, newKey(t))
+	p := newAttester(t, srv.URL, newKey(t))
 
-	first, err := p.Pin(context.Background(), testRecord())
+	first, err := p.Attest(context.Background(), testRecord())
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := p.Pin(context.Background(), testRecord())
+	second, err := p.Attest(context.Background(), testRecord())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestPinRepeatedCallIsStable(t *testing.T) {
 	}
 }
 
-func TestPinErrors(t *testing.T) {
+func TestAttestErrors(t *testing.T) {
 	cases := []struct {
 		name string
 		code string
@@ -163,7 +163,7 @@ func TestPinErrors(t *testing.T) {
 			var calls atomic.Int32
 			srv := node(t, &calls, tc.resp)
 			defer srv.Close()
-			_, err := newPinner(t, srv.URL, newKey(t)).Pin(context.Background(), testRecord())
+			_, err := newAttester(t, srv.URL, newKey(t)).Attest(context.Background(), testRecord())
 			var oe oops.OopsError
 			if !errors.As(err, &oe) || oe.Code() != tc.code {
 				t.Fatalf("err = %v, want code %s", err, tc.code)
@@ -175,11 +175,11 @@ func TestPinErrors(t *testing.T) {
 	}
 }
 
-func TestPinInvalidRecordNeverCallsNode(t *testing.T) {
+func TestAttestInvalidRecordNeverCallsNode(t *testing.T) {
 	var calls atomic.Int32
 	srv := node(t, &calls, okReply)
 	defer srv.Close()
-	_, err := newPinner(t, srv.URL, newKey(t)).Pin(context.Background(), recordpin.Record{SHA256: "abc", Tag: testTag})
+	_, err := newAttester(t, srv.URL, newKey(t)).Attest(context.Background(), attest.Record{SHA256: "abc", Tag: testTag})
 	var oe oops.OopsError
 	if !errors.As(err, &oe) || oe.Code() != pkgErrors.CodeInvalidRecord {
 		t.Fatalf("err = %v, want invalid_record", err)
@@ -189,7 +189,7 @@ func TestPinInvalidRecordNeverCallsNode(t *testing.T) {
 	}
 }
 
-func TestPinTimeout(t *testing.T) {
+func TestAttestTimeout(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -201,7 +201,7 @@ func TestPinTimeout(t *testing.T) {
 	defer close(release) // runs first, so Close never waits on the handler
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, err := newPinner(t, srv.URL, newKey(t)).Pin(ctx, testRecord())
+	_, err := newAttester(t, srv.URL, newKey(t)).Attest(ctx, testRecord())
 	var oe oops.OopsError
 	if !errors.As(err, &oe) || oe.Code() != pkgErrors.CodeTransportFailed {
 		t.Fatalf("err = %v, want transport_failed", err)

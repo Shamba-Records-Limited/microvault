@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Shamba-Records-Limited/microvault/pkg/recordpin"
+	"github.com/Shamba-Records-Limited/microvault/pkg/attest"
 )
 
 // Acceptance records the terms a borrower was shown and accepted. It is
@@ -69,7 +69,7 @@ func (a Acceptance) Validate() error {
 	switch {
 	case a.Seq != 0:
 		return invalid(v, "an acceptance is always the first record")
-	case !recordpin.IsSHA256(a.DisclosureSHA256):
+	case !attest.IsSHA256(a.DisclosureSHA256):
 		return invalid(v, "disclosure digest is not a SHA-256")
 	case strings.TrimSpace(a.Template) == "" || strings.TrimSpace(a.Language) == "":
 		return invalid(v, "template and language are required")

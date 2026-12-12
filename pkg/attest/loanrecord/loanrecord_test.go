@@ -55,9 +55,9 @@ func requireCode(t *testing.T, err error, code string) {
 	}
 }
 
-// TestAcceptance_EncodingIsPinned fixes the exact bytes: a change here is a
+// TestAcceptance_EncodingIsFixed fixes the exact bytes: a change here is a
 // new record version, never a silent edit.
-func TestAcceptance_EncodingIsPinned(t *testing.T) {
+func TestAcceptance_EncodingIsFixed(t *testing.T) {
 	a := sampleAcceptance()
 	s, err := a.Seal()
 	if err != nil {

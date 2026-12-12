@@ -1,4 +1,4 @@
-package recordpin
+package attest
 
 import (
 	"errors"
