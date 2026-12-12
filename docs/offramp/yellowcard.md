@@ -280,3 +280,5 @@ logs a loud `WARN` on startup and on every payout, so it can't slip by unnoticed
   framing and shared conventions.
 - [Soroban / Vault](../soroban/vault.md): the borrow and repay calls the
   off-ramp triggers on-chain.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

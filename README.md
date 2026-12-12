@@ -30,6 +30,8 @@ observability and alerting.
 
 Contributions are welcome! We are excited to see this project grow with help from the community.
 
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
 Before we can merge your contribution, you will need to sign our **Contributor License Agreement (CLA)**. When you open a Pull Request, a bot will automatically check if you've signed and will guide you through the quick, one-time process if needed.
 
 **Why a CLA?** By signing the CLA, you grant us the copyright to your contribution. This is essential for us to be able to manage the dual-licensing of the project, allowing us to offer it to the community under the AGPL while also providing a separate commercial license.

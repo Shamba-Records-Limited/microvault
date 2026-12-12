@@ -164,3 +164,5 @@ package:
 - [Mobile overview](./README.md): the USSD and SMS transports underneath.
 - [On-ramp / MoneyGram cash-in](../onramp/moneygram.md), the rail with the
   strictest delivery requirement.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

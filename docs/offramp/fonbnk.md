@@ -244,3 +244,5 @@ handling in our settlement path yet.**
 - [Off-ramp overview](./README.md), shared conventions and provider selection.
 - [Payment Relay](../relay/README.md), how Fonbnk is chosen over YellowCard.
 - [yellowcard.md](./yellowcard.md): the provider it competes with.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

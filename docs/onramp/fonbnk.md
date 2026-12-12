@@ -91,3 +91,5 @@ webhook; `GetOrderByParams` reads it back by our reference.
 - [On-ramp overview](./README.md)
 - [Fonbnk off-ramp](../offramp/fonbnk.md): the same client's payout direction,
   signing and webhook statuses.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

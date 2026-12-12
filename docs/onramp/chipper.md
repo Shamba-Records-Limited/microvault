@@ -105,3 +105,5 @@ path.
 - **One replica.** A loan is driven by one caller at a time within a
   process; running several credit replicas needs a database lock instead.
 - **Kenya only.** Only `ke_mpesa` is mapped.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

@@ -96,10 +96,10 @@ lint:
 	@$(GOLANGCI) run ./...
 
 # What a pull request should be held to while the pre-existing backlog is worked
-# down: only code that differs from main is reported.
+# down: only code that differs from testnet is reported.
 lint-new:
-	@echo "Linting changes against main..."
-	@$(GOLANGCI) run --new-from-rev=main ./...
+	@echo "Linting changes against testnet..."
+	@$(GOLANGCI) run --new-from-rev=testnet ./...
 
 lint-fix:
 	@echo "Applying auto-fixes..."

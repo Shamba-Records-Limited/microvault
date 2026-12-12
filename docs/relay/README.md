@@ -193,3 +193,5 @@ trusted not to be needed.
   its effective rate is derived from.
 - [yellowcard.md](../offramp/yellowcard.md): the buy/sell rate semantics the
   YellowCard source depends on.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

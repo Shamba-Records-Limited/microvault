@@ -2,8 +2,8 @@
 
 How logs, metrics and traces leave the services, how ops alerts are raised in
 code, and how OpenObserve turns them into Slack, Telegram and PagerDuty
-notifications. The stack and its provisioning live in the credit module
-(`microvault-credit`); the alert vocabulary lives here in core.
+notifications. The stack and its provisioning live in the credit engine; the alert
+vocabulary lives here in core.
 
 ## The stack
 
@@ -103,7 +103,7 @@ make alert-test                 # page tier (default)
 make alert-test TIER=all        # page and digest
 ```
 
-Run it from `microvault-credit`. It writes synthetic `ops alert` lines
+Run it from the credit engine. It writes synthetic `ops alert` lines
 (`Alert pipeline test`, a listed page subject, and `Alert pipeline test
 (digest)`) so the real rules fire. The page tier arrives in about two minutes
 and opens a real PagerDuty incident to resolve; the digest arrives at the
@@ -143,3 +143,5 @@ run them with `docker exec <credit container> ./<cmd>` on testnet. Locally,
 - [Compliance](../compliance/README.md), the vault watcher's alerts.
 - [Off-Ramp](../offramp/README.md), the vault repay reconciler's alerts.
 - [On-Ramp: MoneyGram](../onramp/moneygram.md), the repayment rail's ops playbook.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

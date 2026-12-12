@@ -58,3 +58,5 @@ channel holds no payer email or client IP, and a web or app channel would.
 - **Code references** are clickable links to the file (the function name is
   given alongside, since links resolve to the file, not the line). Some links
   point into the sibling credit module, which owns the loan database.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

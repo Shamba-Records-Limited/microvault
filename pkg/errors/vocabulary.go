@@ -73,6 +73,10 @@ const (
 	// separate from DomainStellarVault so an on-call engineer can filter
 	// compliance failures without matching on message text.
 	DomainCompliance = "compliance"
+
+	// DomainAttestation covers signed records of what a borrower accepted
+	// and the providers that anchor them.
+	DomainAttestation = "attestation"
 )
 
 // Codes are machine-readable failure identifiers, passed to oops.Code. They are

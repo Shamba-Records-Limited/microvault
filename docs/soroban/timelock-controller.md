@@ -215,3 +215,5 @@ stellar contract invoke --id $TIMELOCK_ID --source deployer --network-passphrase
 - **Self-administration leaves no instant escape hatch.** When `admin = None`, `update_delay` and `upgrade` on the controller itself can only run via a full timelocked round-trip. Plan deploys carefully: you cannot shorten the delay or upgrade in an emergency without first scheduling and waiting.
 - **Same `(target, function, args, predecessor, salt)` is single-shot.** After `execute_op` marks the slot `Done`, the same tuple cannot be scheduled again. This is by design. It is what makes the operation ID a stable handle, but it means rerunning an operation requires a fresh salt.
 - **`__check_auth` only validates contexts that target this controller.** Any auth context routed elsewhere panics with `TimelockError::Unauthorized`. This is what prevents a scheduled op against the vault from also being usable as authorization for a different contract in the same transaction.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

@@ -36,6 +36,23 @@ type Config struct {
 	Auth       AuthConfig
 	Shortener  ShortenerConfig
 	Compliance ComplianceConfig
+	Attest     AttestConfig
+}
+
+// AttestConfig selects the provider for signed acceptance records
+// (pkg/attest). Off when Provider is empty.
+type AttestConfig struct {
+	// Provider is the provider name, from ATTEST_PROVIDER; empty is off.
+	Provider string
+	// NiriumAuditURL is the Nirium node, from NIRIUM_AUDIT_URL; empty uses
+	// the testnet node, and is refused on mainnet.
+	NiriumAuditURL string
+	// NiriumRecordSecretKey is the record key seed, from
+	// NIRIUM_RECORD_SECRET_KEY. A key used for nothing else.
+	NiriumRecordSecretKey string
+	// AllowMainnet must be true to record on the public network, from
+	// ATTEST_ALLOW_MAINNET.
+	AllowMainnet bool
 }
 
 // PostgresConfig holds all database-related configuration.
@@ -1257,6 +1274,11 @@ func New() (*Config, error) {
 	}
 
 	// Return the populated config struct
+	attestAllowMainnet, err := envBool("ATTEST_ALLOW_MAINNET")
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
 		Postgres: PostgresConfig{
 			Host:     dbHost,
@@ -1483,6 +1505,12 @@ func New() (*Config, error) {
 			DiditWebhookSecret:      screening.DiditWebhookSecret,
 			DiditReviewScore:        screening.DiditReviewScore,
 			DiditRejectScore:        screening.DiditRejectScore,
+		},
+		Attest: AttestConfig{
+			Provider:              strings.ToLower(strings.TrimSpace(os.Getenv("ATTEST_PROVIDER"))),
+			NiriumAuditURL:        os.Getenv("NIRIUM_AUDIT_URL"),
+			NiriumRecordSecretKey: os.Getenv("NIRIUM_RECORD_SECRET_KEY"),
+			AllowMainnet:          attestAllowMainnet,
 		},
 	}, nil
 }
