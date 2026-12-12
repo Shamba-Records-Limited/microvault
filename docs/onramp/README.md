@@ -14,7 +14,7 @@ settling their debt without ever holding crypto.
 | Provider | Doc | Rail | Status |
 |---|---|---|---|
 | MoneyGram | [moneygram.md](./moneygram.md) | SEP-24 anchor cash-in at an agent | Wired end to end |
-| Chipper | [chipper.md](./chipper.md) | M-Pesa in, USDC on Stellar out (one order) | Wired; on with `REPAYMENT_RAIL_MPESA=chipper` |
+| Chipper | [chipper.md](./chipper.md) | Mobile money in, USDC on Stellar out (one order) | Wired; on with `REPAYMENT_RAIL=chipper` |
 | YellowCard | [yellowcard.md](./yellowcard.md) | Mobile money in, USDC on Stellar out (direct-settlement receive) | Package only, not wired |
 | Fonbnk | [fonbnk.md](./fonbnk.md) | Mobile money STK push in, USDC on Stellar out (server-to-server order) | Package only, not wired |
 

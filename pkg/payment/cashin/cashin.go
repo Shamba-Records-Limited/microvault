@@ -97,7 +97,10 @@ type Request struct {
 // PromptRequest carries the inputs to push a payment request to the payer's
 // handset.
 type PromptRequest struct {
-	LoanID    string
+	LoanID string
+	// Network is the network the borrower chose to pay from; empty means
+	// ProviderMpesa. Only a collector serving several networks reads it.
+	Network   ProviderID
 	Payer     string
 	AmountKES int64
 	// AmountUSDCStroops is the same payoff AmountKES was converted from, in

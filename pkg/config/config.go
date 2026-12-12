@@ -553,10 +553,11 @@ type PaymentsConfig struct {
 	// is on.
 	MobileMoneyBorrow bool
 
-	// RepaymentRailMpesa picks who collects a repayment when the borrower
-	// chooses M-Pesa: RepaymentRailDaraja (default) or RepaymentRailChipper.
-	// From REPAYMENT_RAIL_MPESA.
-	RepaymentRailMpesa string
+	// RepaymentRail picks who collects mobile money repayments:
+	// RepaymentRailOperator (default), each network's own API, or
+	// RepaymentRailChipper, which collects every network listed in
+	// CHIPPER_METHOD_CODES. From REPAYMENT_RAIL.
+	RepaymentRail string
 
 	// LoanReferencePrefix is the 2-character namespace prefix on generated loan
 	// references, defaulting to loanref.DefaultPrefix. From
@@ -889,7 +890,10 @@ func New() (*Config, error) {
 		loanRefPrefix = v
 	}
 
-	repaymentRailMpesa, err := parseRepaymentRail(os.Getenv("REPAYMENT_RAIL_MPESA"))
+	if os.Getenv("REPAYMENT_RAIL_MPESA") != "" {
+		return nil, errors.New("REPAYMENT_RAIL_MPESA was replaced by REPAYMENT_RAIL (operator or chipper)")
+	}
+	repaymentRail, err := parseRepaymentRail(os.Getenv("REPAYMENT_RAIL"))
 	if err != nil {
 		return nil, err
 	}
@@ -1347,7 +1351,7 @@ func New() (*Config, error) {
 		Payments: PaymentsConfig{
 			EntryFXBufferPct:          entryFXBuffer,
 			EnableProviderRelaySwitch: enableRelaySwitch,
-			RepaymentRailMpesa:        repaymentRailMpesa,
+			RepaymentRail:             repaymentRail,
 			RoundAnchorAmounts:        roundAnchor,
 			MobileMoneyBorrow:         mobileMoneyBorrow,
 			LoanReferencePrefix:       loanRefPrefix,
@@ -2163,27 +2167,43 @@ func treasuryPublicFromSecret(secret string) string {
 	return kp.Address()
 }
 
-// Repayment rails for the M-Pesa repay choice.
+// Repayment rails.
 const (
-	RepaymentRailDaraja  = "daraja"
-	RepaymentRailChipper = "chipper"
+	RepaymentRailOperator = "operator"
+	RepaymentRailChipper  = "chipper"
 )
+
+// RepaymentNetworks are the mobile money networks a borrower can repay from,
+// as CHIPPER_METHOD_CODES names them.
+var RepaymentNetworks = []string{"MPESA", "AIRTEL"}
 
 func parseRepaymentRail(raw string) (string, error) {
 	switch rail := strings.ToLower(strings.TrimSpace(raw)); rail {
 	case "":
-		return RepaymentRailDaraja, nil
-	case RepaymentRailDaraja, RepaymentRailChipper:
+		return RepaymentRailOperator, nil
+	case RepaymentRailOperator, RepaymentRailChipper:
 		return rail, nil
 	default:
-		return "", fmt.Errorf("REPAYMENT_RAIL_MPESA must be %q or %q, got %q", RepaymentRailDaraja, RepaymentRailChipper, raw)
+		return "", fmt.Errorf("REPAYMENT_RAIL must be %q or %q, got %q", RepaymentRailOperator, RepaymentRailChipper, raw)
 	}
+}
+
+// ChipperCollects reports whether Chipper collects repayments from momo,
+// a network such as "MPESA".
+func (p PaymentsConfig) ChipperCollects(momo string) bool {
+	return p.RepaymentRail == RepaymentRailChipper && p.Chipper.MethodCodes[strings.ToUpper(momo)] != ""
 }
 
 // ValidateRepaymentRails refuses a rail whose provider is not configured.
 func (p PaymentsConfig) ValidateRepaymentRails() error {
-	if p.RepaymentRailMpesa == RepaymentRailChipper && !p.Chipper.Enabled() {
-		return fmt.Errorf("REPAYMENT_RAIL_MPESA=chipper needs CHIPPER_API_KEY")
+	if p.RepaymentRail != RepaymentRailChipper {
+		return nil
+	}
+	if !p.Chipper.Enabled() {
+		return errors.New("REPAYMENT_RAIL=chipper needs CHIPPER_API_KEY")
+	}
+	if !slices.ContainsFunc(RepaymentNetworks, p.ChipperCollects) {
+		return fmt.Errorf("REPAYMENT_RAIL=chipper needs CHIPPER_METHOD_CODES to list one of %s", strings.Join(RepaymentNetworks, ", "))
 	}
 	return nil
 }

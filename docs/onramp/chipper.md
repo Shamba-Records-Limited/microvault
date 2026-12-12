@@ -14,16 +14,24 @@ opens, drives and settles the order.
 
 ## Turning it on
 
-`REPAYMENT_RAIL_MPESA=chipper`, with Chipper configured and an `MPESA` entry in
-`CHIPPER_METHOD_CODES`. The default, `daraja`, keeps M-Pesa on Daraja. The USSD
-menu does not change: the borrower still picks M-Pesa, and config decides who
-collects. The paybill line stays on Daraja, and disappears when Daraja is not
-configured; Chipper can be a deployment's only M-Pesa path.
+`REPAYMENT_RAIL=chipper`, with Chipper configured. Chipper then collects from
+every network listed in `CHIPPER_METHOD_CODES` (`MPESA=ke_mpesa`, for example),
+using that network's code; a network not listed stays with its operator. The
+default, `operator`, leaves M-Pesa on Daraja and Airtel Money on Airtel. Boot
+fails when the rail is `chipper` and the list names no repayment network. The
+same list decides which networks Chipper pays out to, so listing a network
+hands both directions to Chipper. Take method codes from Chipper's capabilities
+for the country; `ke_mpesa` is the only Kenyan code proven so far.
+
+The USSD menu does not change: the borrower still picks a network, and config
+decides who collects. The paybill line stays on Daraja, and disappears when
+Daraja is not configured; Chipper can be a deployment's only M-Pesa path.
 
 ## The flow
 
 1. **Prompt.** The payoff is locked on the loan and a Chipper order is opened:
-   `from` is `ke_mpesa` with the borrower's number, `to` is `usdc_stellar` at
+   `from` is the chosen network's method code (`ke_mpesa` for M-Pesa) with the
+   borrower's number, `to` is `usdc_stellar` at
    the treasury with the payoff as `to.amount` (rounded up to six decimals) and
    the borrower's child-account memo as `to.tag`. Chipper prompts the borrower
    and adds its fee to what they pay, so the treasury receives the full payoff.

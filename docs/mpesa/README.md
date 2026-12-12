@@ -333,7 +333,7 @@ unset, neither server validates the rest of `MpesaConfig`, mounts the Daraja
 or Hakikisha routes, or shows the paybill line, and the credit service starts
 no Daraja client, prompt or worker. Setting only one of the pair is a boot
 error. M-Pesa repayments can then come through a ramp instead
-(`REPAYMENT_RAIL_MPESA=chipper`; see [`docs/onramp/chipper.md`](../onramp/chipper.md)).
+(`REPAYMENT_RAIL=chipper`; see [`docs/onramp/chipper.md`](../onramp/chipper.md)).
 
 `MpesaConfig` ([`pkg/config/config.go`](../../pkg/config/config.go)) fields
 worth knowing beyond their doc comments:

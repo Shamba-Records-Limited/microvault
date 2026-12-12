@@ -78,8 +78,8 @@ func TestParseFloatAlert(t *testing.T) {
 
 func TestParseRepaymentRail(t *testing.T) {
 	cases := []struct{ raw, want string }{
-		{"", RepaymentRailDaraja},
-		{"daraja", RepaymentRailDaraja},
+		{"", RepaymentRailOperator},
+		{"operator", RepaymentRailOperator},
 		{"  Chipper\t", RepaymentRailChipper},
 	}
 	for _, tc := range cases {
@@ -88,20 +88,39 @@ func TestParseRepaymentRail(t *testing.T) {
 			t.Errorf("parseRepaymentRail(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
 		}
 	}
+	if _, err := parseRepaymentRail("daraja"); err == nil {
+		t.Error("the old per-network value must be refused")
+	}
 	if _, err := parseRepaymentRail("fonbnk"); err == nil {
 		t.Error("an unknown rail must be refused")
 	}
 }
 
 func TestValidateRepaymentRails(t *testing.T) {
-	if err := (PaymentsConfig{RepaymentRailMpesa: RepaymentRailChipper}).ValidateRepaymentRails(); err == nil {
+	mpesa := map[string]string{"MPESA": "ke_mpesa"}
+	if err := (PaymentsConfig{RepaymentRail: RepaymentRailChipper, Chipper: ChipperConfig{MethodCodes: mpesa}}).ValidateRepaymentRails(); err == nil {
 		t.Error("chipper rail without a chipper key must be refused")
 	}
-	ok := PaymentsConfig{RepaymentRailMpesa: RepaymentRailChipper, Chipper: ChipperConfig{APIKey: "sk_test_x"}}
+	noNetwork := PaymentsConfig{RepaymentRail: RepaymentRailChipper, Chipper: ChipperConfig{APIKey: "sk_test_x", MethodCodes: map[string]string{"MTN_GH": "gh_mtn"}}}
+	if err := noNetwork.ValidateRepaymentRails(); err == nil {
+		t.Error("chipper rail listing no repayment network must be refused")
+	}
+	ok := PaymentsConfig{RepaymentRail: RepaymentRailChipper, Chipper: ChipperConfig{APIKey: "sk_test_x", MethodCodes: mpesa}}
 	if err := ok.ValidateRepaymentRails(); err != nil {
 		t.Errorf("configured chipper rail refused: %v", err)
 	}
-	if err := (PaymentsConfig{RepaymentRailMpesa: RepaymentRailDaraja}).ValidateRepaymentRails(); err != nil {
-		t.Errorf("daraja rail refused: %v", err)
+	if err := (PaymentsConfig{RepaymentRail: RepaymentRailOperator}).ValidateRepaymentRails(); err != nil {
+		t.Errorf("operator rail refused: %v", err)
+	}
+}
+
+func TestChipperCollects(t *testing.T) {
+	p := PaymentsConfig{RepaymentRail: RepaymentRailChipper, Chipper: ChipperConfig{MethodCodes: map[string]string{"MPESA": "ke_mpesa"}}}
+	if !p.ChipperCollects("mpesa") || p.ChipperCollects("AIRTEL") {
+		t.Error("chipper collects exactly the listed networks")
+	}
+	p.RepaymentRail = RepaymentRailOperator
+	if p.ChipperCollects("MPESA") {
+		t.Error("the operator rail leaves every network to its operator")
 	}
 }
