@@ -38,6 +38,7 @@ type YellowCardOffRampAdapter struct {
 	treasury               offramp.TreasuryTransfer
 	businessID             string
 	businessName           string
+	refundAddress          string
 	testDestinationPhone   string // gated test-only override; see config docs.
 	testDestinationAddress string // gated test-only override; see config docs.
 	logger                 *slog.Logger
@@ -58,6 +59,11 @@ type YellowCardOffRampConfig struct {
 	BusinessID   string
 	BusinessName string
 	Logger       *slog.Logger
+
+	// RefundAddress is the Stellar address YellowCard refunds a failed direct
+	// settlement to, normally the treasury. Empty leaves refunds to YellowCard
+	// support.
+	RefundAddress string
 
 	// TestDestinationPhoneOverride replaces every payment request's
 	// destination phone with a fixed value. Used for testing against
@@ -99,6 +105,7 @@ func NewYellowCardOffRampAdapter(cfg YellowCardOffRampConfig) *YellowCardOffRamp
 		treasury:               cfg.Treasury,
 		businessID:             cfg.BusinessID,
 		businessName:           cfg.BusinessName,
+		refundAddress:          cfg.RefundAddress,
 		testDestinationPhone:   cfg.TestDestinationPhoneOverride,
 		testDestinationAddress: cfg.TestDestinationAddressOverride,
 		logger:                 scoped,
@@ -293,6 +300,7 @@ func (a *YellowCardOffRampAdapter) tryDirectSettlement(ctx context.Context, p *d
 		CryptoCurrency: yellowcard.CryptoCurrencyUSDC,
 		CryptoNetwork:  yellowcard.CryptoNetworkXLM,
 		CryptoAmount:   p.req.AmountUSD,
+		RefundAddress:  a.refundAddress,
 	}
 
 	a.logger.InfoContext(ctx, "submitting direct settlement payment to YellowCard",

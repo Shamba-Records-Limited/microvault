@@ -70,7 +70,7 @@ func TestYellowCardReconciler_AppliesFinalOutcomes(t *testing.T) {
 // A payout still in progress is left for its webhook: re-applying it would
 // repeat side effects such as the pending-liquidity alert on every pass.
 func TestYellowCardReconciler_LeavesPayoutsInProgress(t *testing.T) {
-	for _, status := range []string{yellowcard.StatusProcessing, yellowcard.StatusPendingLiquidity, yellowcard.StatusPendingSettlement, yellowcard.StatusRefunded} {
+	for _, status := range []string{yellowcard.StatusProcessing, yellowcard.StatusPendingLiquidity, yellowcard.StatusPendingSettlement, yellowcard.StatusPendingConfirmation, yellowcard.StatusRefunded} {
 		t.Run(status, func(t *testing.T) {
 			disb := &fakeDisb{}
 			r, alerts := ycReconciler(disb, &fakePayments{details: &yellowcard.PaymentDetails{Status: status}}, false, inFlightPayout())
@@ -105,6 +105,47 @@ func TestYellowCardReconciler_ToleratesFailures(t *testing.T) {
 		r, _ := ycReconciler(disb, &fakePayments{details: &yellowcard.PaymentDetails{Status: yellowcard.StatusComplete}}, false, store)
 		r.Tick(context.Background())
 		assert.Empty(t, disb.statuses)
+	})
+}
+
+func TestYellowCardReconciler_AlertsOnceOnAStuckPayout(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	stuck := func(age time.Duration) *fakeYellowCardStore {
+		return &fakeYellowCardStore{inFlight: []YellowCardInFlight{{SequenceID: "seq-1", LoanID: "loan-1", PaymentID: "pay-1", UpdatedAt: now.Add(-age)}}}
+	}
+
+	t.Run("not yet past the threshold", func(t *testing.T) {
+		r, alerts := ycReconciler(&fakeDisb{}, &fakePayments{details: &yellowcard.PaymentDetails{Status: yellowcard.StatusPendingConfirmation}}, false, stuck(30*time.Minute))
+		r.Tick(context.Background())
+		assert.Zero(t, alerts.count)
+	})
+	t.Run("once per status", func(t *testing.T) {
+		payments := &fakePayments{details: &yellowcard.PaymentDetails{Status: yellowcard.StatusPendingConfirmation}}
+		disb := &fakeDisb{}
+		r, alerts := ycReconciler(disb, payments, false, stuck(2*time.Hour))
+		r.Tick(context.Background())
+		r.Tick(context.Background())
+		assert.Equal(t, 1, alerts.count)
+		assert.Empty(t, disb.statuses)
+
+		payments.details = &yellowcard.PaymentDetails{Status: yellowcard.StatusProcessing}
+		r.Tick(context.Background())
+		assert.Equal(t, 2, alerts.count)
+	})
+	t.Run("forgotten once no longer in flight", func(t *testing.T) {
+		store := stuck(2 * time.Hour)
+		r, _ := ycReconciler(&fakeDisb{}, &fakePayments{details: &yellowcard.PaymentDetails{Status: yellowcard.StatusPendingConfirmation}}, false, store)
+		r.Tick(context.Background())
+		require.Len(t, r.alerted, 1)
+
+		store.inFlight = nil
+		r.Tick(context.Background())
+		assert.Empty(t, r.alerted)
+	})
+	t.Run("no update time, no alert", func(t *testing.T) {
+		r, alerts := ycReconciler(&fakeDisb{}, &fakePayments{details: &yellowcard.PaymentDetails{Status: yellowcard.StatusPendingConfirmation}}, false, inFlightPayout())
+		r.Tick(context.Background())
+		assert.Zero(t, alerts.count)
 	})
 }
 

@@ -94,7 +94,11 @@ func (s *Service) ProcessYellowCardEvent(ctx context.Context, event yellowcard.W
 	status := event.Status
 
 	ctx = logging.With(ctx, slog.String(pkgErrors.AttrSequenceID, seqID), slog.String("payment_id", paymentID))
-	slog.InfoContext(ctx, "yellowcard webhook received", slog.String("event", event.Event), slog.String("status", status))
+	attrs := []any{slog.String("event", event.Event), slog.String("status", status)}
+	if event.ErrorCode != "" {
+		attrs = append(attrs, slog.String("error_code", event.ErrorCode))
+	}
+	slog.InfoContext(ctx, "yellowcard webhook received", attrs...)
 
 	// YC's webhook payload doesn't carry directSettlement; derive it from the
 	// loan record. Look up lazily — only failed events branch on it.
@@ -260,7 +264,7 @@ func (s *Service) handleByStatus(ctx context.Context, seqID, paymentID, status s
 				Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not write the disbursement status")
 		}
 
-	case yellowcard.StatusPendingSettlement:
+	case yellowcard.StatusPendingSettlement, yellowcard.StatusPendingConfirmation:
 		// Direct settlement only: waiting for crypto payment. This is expected.
 		if err := s.disbursements.UpdateDisbursementStatus(ctx, seqID, yellowcard.DisbursementDirectSubmitted); err != nil {
 			return webhookErr("update_status").With("target_status", "direct_submitted").
