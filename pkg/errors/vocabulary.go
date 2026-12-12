@@ -73,6 +73,10 @@ const (
 	// separate from DomainStellarVault so an on-call engineer can filter
 	// compliance failures without matching on message text.
 	DomainCompliance = "compliance"
+
+	// DomainRecordPinning covers loan records and the providers that pin
+	// their hashes.
+	DomainRecordPinning = "record_pinning"
 )
 
 // Codes are machine-readable failure identifiers, passed to oops.Code. They are
@@ -100,6 +104,9 @@ const (
 
 	// CodeInvalidMemo is a Stellar memo that cannot be sent as its declared type.
 	CodeInvalidMemo = "invalid_memo"
+
+	// CodeInvalidRecord is a loan record missing what makes it checkable later.
+	CodeInvalidRecord = "invalid_record"
 
 	// CodeBelowAnchorMinimum is an amount under a provider's floor — for
 	// MoneyGram deposits, 15 USDC. Distinct from CodeInvalidAmount because the

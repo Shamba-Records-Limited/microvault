@@ -27,15 +27,35 @@ import (
 
 // Config holds all configuration for the application, composed of sub-configs.
 type Config struct {
-	Postgres   PostgresConfig
-	Redis      RedisConfig
-	Server     ServerConfig
-	Stellar    StellarConfig
-	Payments   PaymentsConfig
-	Mobile     MobileConfig
-	Auth       AuthConfig
-	Shortener  ShortenerConfig
-	Compliance ComplianceConfig
+	Postgres      PostgresConfig
+	Redis         RedisConfig
+	Server        ServerConfig
+	Stellar       StellarConfig
+	Payments      PaymentsConfig
+	Mobile        MobileConfig
+	Auth          AuthConfig
+	Shortener     ShortenerConfig
+	Compliance    ComplianceConfig
+	RecordPinning RecordPinningConfig
+}
+
+// RecordPinningConfig selects the provider that pins loan record hashes
+// (pkg/recordpin). Off when Provider is empty.
+type RecordPinningConfig struct {
+	// Provider is the provider name, from RECORD_PINNING_PROVIDER; empty is off.
+	Provider string
+	// AllowMainnet must be true to pin on the public network, from
+	// RECORD_PINNING_ALLOW_MAINNET.
+	AllowMainnet bool
+	// RefKey is the hex key that digests payment references in records, from
+	// RECORD_PINNING_REF_KEY.
+	RefKey string
+	// NiriumAuditURL is the Nirium node, from NIRIUM_AUDIT_URL; empty uses
+	// the testnet node, and is refused on mainnet.
+	NiriumAuditURL string
+	// NiriumRecordSecretKey is the record key seed, from
+	// NIRIUM_RECORD_SECRET_KEY. A key used for nothing else.
+	NiriumRecordSecretKey string
 }
 
 // PostgresConfig holds all database-related configuration.
@@ -1256,6 +1276,11 @@ func New() (*Config, error) {
 		return nil, err
 	}
 
+	recordPinningAllowMainnet, err := envBool("RECORD_PINNING_ALLOW_MAINNET")
+	if err != nil {
+		return nil, err
+	}
+
 	// Return the populated config struct
 	return &Config{
 		Postgres: PostgresConfig{
@@ -1483,6 +1508,13 @@ func New() (*Config, error) {
 			DiditWebhookSecret:      screening.DiditWebhookSecret,
 			DiditReviewScore:        screening.DiditReviewScore,
 			DiditRejectScore:        screening.DiditRejectScore,
+		},
+		RecordPinning: RecordPinningConfig{
+			Provider:              strings.ToLower(strings.TrimSpace(os.Getenv("RECORD_PINNING_PROVIDER"))),
+			AllowMainnet:          recordPinningAllowMainnet,
+			RefKey:                os.Getenv("RECORD_PINNING_REF_KEY"),
+			NiriumAuditURL:        os.Getenv("NIRIUM_AUDIT_URL"),
+			NiriumRecordSecretKey: os.Getenv("NIRIUM_RECORD_SECRET_KEY"),
 		},
 	}, nil
 }
