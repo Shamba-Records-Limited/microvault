@@ -43,3 +43,20 @@ func TestBuildPaymentRequest_RequiredTopLevelFields(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPaymentRequest_SenderNameOverride(t *testing.T) {
+	params := &disbursementParams{
+		req:         offramp.Request{LoanID: "loan-1", DestinationPhone: "+254711111111", CountryCode: "KE"},
+		momoChannel: yellowcard.Channel{ID: "ch-1", Currency: "KES", Country: "KE"},
+	}
+
+	plain := NewYellowCardOffRampAdapter(YellowCardOffRampConfig{BusinessName: "Microvault"})
+	if got := plain.buildPaymentRequest(params).Sender.BusinessName; got != "Microvault" {
+		t.Fatalf("sender name = %q, want Microvault", got)
+	}
+
+	overridden := NewYellowCardOffRampAdapter(YellowCardOffRampConfig{BusinessName: "Microvault", TestSenderNameOverride: "Microvault Successful"})
+	if got := overridden.buildPaymentRequest(params).Sender.BusinessName; got != "Microvault Successful" {
+		t.Fatalf("sender name = %q, want Microvault Successful", got)
+	}
+}

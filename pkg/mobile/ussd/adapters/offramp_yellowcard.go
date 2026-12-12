@@ -41,6 +41,7 @@ type YellowCardOffRampAdapter struct {
 	refundAddress          string
 	testDestinationPhone   string // gated test-only override; see config docs.
 	testDestinationAddress string // gated test-only override; see config docs.
+	testSenderName         string // gated test-only override; see config docs.
 	logger                 *slog.Logger
 
 	// Thread-safe caching for channels and networks
@@ -83,6 +84,12 @@ type YellowCardOffRampConfig struct {
 	// failover without creating an orphaned direct YC payment. Same production
 	// gate as the phone override.
 	TestDestinationAddressOverride string
+
+	// TestSenderNameOverride replaces the sender business name. YellowCard's
+	// sandbox only simulates a direct settlement's crypto receipt when the
+	// sender name contains "Successful" (or "Failure"). Same production gate
+	// as the phone override.
+	TestSenderNameOverride string
 }
 
 // NewYellowCardOffRampAdapter creates a new YellowCard off-ramp adapter.
@@ -100,6 +107,10 @@ func NewYellowCardOffRampAdapter(cfg YellowCardOffRampConfig) *YellowCardOffRamp
 		scoped.Warn("YC test destination address override active — direct settlement will send to a fixed Stellar address; DO NOT use in production",
 			"override_address", cfg.TestDestinationAddressOverride)
 	}
+	if cfg.TestSenderNameOverride != "" {
+		scoped.Warn("YC test sender name override active — every payment carries a fixed sender name; DO NOT use in production",
+			"override_sender_name", cfg.TestSenderNameOverride)
+	}
 	return &YellowCardOffRampAdapter{
 		ycAdapter:              cfg.Adapter,
 		treasury:               cfg.Treasury,
@@ -108,6 +119,7 @@ func NewYellowCardOffRampAdapter(cfg YellowCardOffRampConfig) *YellowCardOffRamp
 		refundAddress:          cfg.RefundAddress,
 		testDestinationPhone:   cfg.TestDestinationPhoneOverride,
 		testDestinationAddress: cfg.TestDestinationAddressOverride,
+		testSenderName:         cfg.TestSenderNameOverride,
 		logger:                 scoped,
 		cachedChannels:         make(map[string][]yellowcard.Channel),
 		cachedNetworks:         make(map[string][]yellowcard.Network),
@@ -545,6 +557,15 @@ func (a *YellowCardOffRampAdapter) buildPaymentRequest(p *disbursementParams) ye
 		phone = phoneutil.Normalize(a.testDestinationPhone)
 	}
 
+	senderName := a.businessName
+	if a.testSenderName != "" {
+		a.logger.Warn("YC test sender name override applied",
+			"loan_id", p.req.LoanID,
+			"override_sender_name", a.testSenderName,
+		)
+		senderName = a.testSenderName
+	}
+
 	return yellowcard.PaymentRequest{
 		ChannelID:    p.momoChannel.ID,
 		ChannelType:  yellowcard.ChannelTypeMomo,
@@ -558,7 +579,7 @@ func (a *YellowCardOffRampAdapter) buildPaymentRequest(p *disbursementParams) ye
 		ForceAccept:  true,
 		Sender: yellowcard.Sender{
 			BusinessID:   a.businessID,
-			BusinessName: sanitizeYCName(a.businessName),
+			BusinessName: sanitizeYCName(senderName),
 		},
 		Destination: yellowcard.Destination{
 			AccountNumber: phone,

@@ -1492,6 +1492,10 @@ const docTemplate = `{
                     "description": "LnInvoice is the Lightning invoice, present only for Lightning settlements.",
                     "type": "string"
                 },
+                "refundAddress": {
+                    "description": "RefundAddress is where YellowCard returns the crypto of a failed direct\nsettlement. Without it YellowCard refunds nothing automatically.",
+                    "type": "string"
+                },
                 "walletAddress": {
                     "description": "WalletAddress is the crypto address funds were sent to or received from.",
                     "type": "string"
