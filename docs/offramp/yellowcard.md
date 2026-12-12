@@ -226,17 +226,16 @@ Everything tunable on the YC off-ramp, and how each behaves in production.
 
 ### Test-only overrides (must be OFF in production)
 
-These exist purely to exercise the flow against YC's sandbox. All live on
+These exist purely to exercise the flow against YC's sandbox. Both live on
 `YellowCardOffRampConfig` ([`offramp_yellowcard.go`](../../pkg/mobile/ussd/adapters/offramp_yellowcard.go)) and both are **gated by the
 host that wires up the adapter**: the env vars must only be read when
-`SERVER_ENVIRONMENT` is not `production`. Whenever one is active, the adapter
+`SERVER_ENVIRONMENT` is not `production`. Whenever either is active, the adapter
 logs a loud `WARN` on startup and on every payout, so it can't slip by unnoticed.
 
 | Override | What it forces | Why it exists |
 |---|---|---|
 | `TestDestinationPhoneOverride` | Every payout goes to one fixed phone number | Hit YC's sandbox simulation numbers (e.g. a guaranteed-success momo number) instead of real users |
 | `TestDestinationAddressOverride` | Direct mode checks *this* address's trustline before submitting | Point it at an address with no USDC trustline to deliberately trigger the direct to fiat failover without leaving an orphaned direct payment at YC |
-| `TestSenderNameOverride` | Every payment carries this sender business name | YC's sandbox simulates a direct settlement's crypto receipt only when the sender name contains `Successful` (or `Failure`); without it the payout sits in `PENDING_CONFIRMATION` |
 
 ### Normal configuration
 

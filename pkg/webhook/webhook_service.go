@@ -94,7 +94,11 @@ func (s *Service) ProcessYellowCardEvent(ctx context.Context, event yellowcard.W
 	status := event.Status
 
 	ctx = logging.With(ctx, slog.String(pkgErrors.AttrSequenceID, seqID), slog.String("payment_id", paymentID))
-	slog.InfoContext(ctx, "yellowcard webhook received", slog.String("event", event.Event), slog.String("status", status))
+	attrs := []any{slog.String("event", event.Event), slog.String("status", status)}
+	if event.ErrorCode != "" {
+		attrs = append(attrs, slog.String("error_code", event.ErrorCode))
+	}
+	slog.InfoContext(ctx, "yellowcard webhook received", attrs...)
 
 	// YC's webhook payload doesn't carry directSettlement; derive it from the
 	// loan record. Look up lazily — only failed events branch on it.
