@@ -1,15 +1,79 @@
 # Record Pinning
 
-Developer reference for **recordpin**: the port that pins small, signed records
-to IPFS through a pluggable provider, so anyone holding a record's hash can
-fetch it and check it without asking us.
+Developer reference for **recordpin**: a signed, tamper-evident audit trail of
+each loan, with no personal data leaving the platform.
 
 Code: [`pkg/recordpin`](../../pkg/recordpin).
 
-Status: the interface only. No provider ships yet and nothing in the platform
-calls it. When it is wired in, it sits behind a switch that is off by default.
+Off by default. With `RECORD_PINNING_PROVIDER` unset nothing is built, signed
+or sent.
 
 ---
+
+## What leaves the platform: a hash, never a record
+
+Every provider gets the same three things: a record's SHA-256, its tag and the
+platform's signature over the hash. The record bytes stay with the platform,
+next to the loan, and are handed to a borrower, a lender or a reviewer when
+they ask. Anyone holding a record can hash it and check the result against the
+pinned hash; nobody can get from the hash back to the record.
+
+This applies to every provider. A provider that needs more than the hash is a
+change to this design, not an option of one provider.
+
+## The records of a loan
+
+[`pkg/recordpin/loanrecord`](../../pkg/recordpin/loanrecord) builds three
+kinds, each with its own format version, which is also the tag it is pinned
+under:
+
+| Record | Version | When |
+|---|---|---|
+| `Acceptance` | `microvault-loan-acceptance-v1` | the borrower confirmed the terms with their PIN |
+| `Disbursement` | `microvault-loan-disbursement-v1` | the payout reached the borrower |
+| `Repayment` | `microvault-loan-repayment-v1` | one per repayment applied to the loan |
+
+Every record opens with the same header:
+
+| Field | Meaning |
+|---|---|
+| `version` | the format version above |
+| `loanReference` | the loan's short reference (`pkg/loanref`) |
+| `seq` | position in the loan's chain, from 0 |
+| `prev` | SHA-256 of the record before it; empty for the first |
+| `nonce` | random, set when the record is built |
+
+**The chain.** `seq` and `prev` link each record to the one before it, so a
+missing or altered record breaks every hash after it. An acceptance is always
+`seq` 0. A loan with no terms screen starts its chain at the disbursement.
+Build the next link with `loanrecord.After(previous)`.
+
+**The nonce.** Loan figures are predictable: round amounts, fixed terms, a
+short reference. Without the nonce, someone who knows a loan could rebuild
+candidate records and match one against the pinned hash. The nonce is fixed
+once the record is built, so the stored bytes always hash to the same value.
+
+**Acceptance** adds the SHA-256 of the disclosure text exactly as shown on the
+handset, its template and language, the principal, currency, duration, maximum
+repayment, due date and the accept time.
+
+**Disbursement and Repayment** add the rail (`yellowcard`, `mpesa`, ...), the
+local amount in minor units, the currency, the USDC amount in stroops, a digest
+of the provider's payment reference, the vault transaction hash and the time.
+A repayment also says whether it closed the loan.
+
+**Payment references are digested.** `loanrecord.RefDigester` keys an
+HMAC-SHA256 with `RECORD_PINNING_REF_KEY` over the loan reference and the
+provider reference, so a record names a payment without exposing it and the
+same reference digests differently on two loans. The payment record
+constructors take the raw reference and never store it.
+
+No record holds a phone number, name, national ID or user ID.
+
+**Store the sealed bytes, never rebuild them.** `Seal()` validates a record
+and returns its bytes and the `recordpin.Record` to pin. Keep those bytes as
+they are. Rebuilding a record from the loan's current data gives a new nonce
+and a different hash.
 
 ## The contract
 
@@ -20,53 +84,34 @@ type Pinner interface {
 }
 
 type Record struct {
-    Bytes  []byte // canonical JSON, signature already inside
-    SHA256 string // lowercase hex of Bytes
-    Tag    string
+    SHA256 string // lowercase hex of the record bytes
+    Tag    string // the record's format version
 }
 
 type Pinned struct {
     Provider string
-    CID      string
-    Document []byte // the exact bytes the provider pinned
-    URL      string
+    CID      string // where the pinned receipt lives on IPFS
+    Signer   string // public key that signed the hash
     PinnedAt time.Time
 }
 ```
 
-Build records with `recordpin.NewRecord(canonical, tag)`. It hashes the bytes
-and keeps its own copy, so a caller reusing its buffer cannot change a record
-after the fact.
-
-## A record's identity is its hash, not its CID
-
-A provider may pin the record as it is, or wrap it in a document of its own and
-pin that. The same record can therefore carry a different CID on each
-provider. Everything that refers to a record (a later record pointing at an
-earlier one, a link handed to a reader) uses `Record.SHA256`. A CID only says
-where one copy can be fetched.
+`pinners.New(cfg.RecordPinning, mainnet)` returns the configured provider, or
+nil when pinning is off.
 
 ## Rules for a provider
 
-- **`Name` is stable and lowercase** (`nirium`, `filebase`, `kubo`). It is the
-  key callers store each pin under and select providers by, so renaming it
-  orphans every pin already recorded.
-- **Pinning the same record twice is safe.** Callers retry on any error, so a
-  second `Pin` of a record must succeed and return the same CID, never a
-  duplicate or an error.
-- **`Document` holds the exact bytes pinned**, byte for byte: the record
-  itself, or the provider's wrapper around it. Re-pinning those bytes on any
-  IPFS service reproduces the same CID, which is how pins survive. Never return re-encoded or pretty-printed JSON.
-- **Check what came back.** If the provider reports a content hash, compare it
-  with `Record.SHA256` and fail on a mismatch. If it pins the bytes as they
-  are, compute the CID locally and compare.
-- **Send nothing beyond the record.** Records are built without personal data;
-  a provider must not attach phone numbers, names or account identifiers in
-  tags, metadata or headers.
-- **Return an error on a rate limit**, never block until the window reopens.
-  Callers own backoff.
-- **Errors use `samber/oops`** with the provider's name as the domain, so
-  failures land in the same log attributes as the rest of the platform.
+- **Send only the hash, the tag and your signature.** Never the record bytes,
+  and nothing personal in tags, metadata or headers.
+- **`Name` is stable and lowercase** (`nirium`). It is the key pins are stored
+  and selected under; renaming it orphans every pin already recorded.
+- **Pinning the same record twice is safe.** A second `Pin` must succeed, not
+  fail as a duplicate.
+- **Check what came back.** Confirm the receipt names your signer, and fail
+  when it does not.
+- **One attempt.** Return an error on a rate limit or an outage; the caller
+  owns retries and backoff.
+- **Errors use `samber/oops`** in the `record_pinning` domain.
 
 ## Adding a provider
 
@@ -75,39 +120,71 @@ where one copy can be fetched.
 ```go
 package myprovider
 
-import (
-    "context"
-
-    "github.com/Shamba-Records-Limited/microvault/pkg/recordpin"
-)
-
-type Pinner struct { /* http client, base URL, credentials */ }
-
-func New(/* options */) *Pinner { /* ... */ }
-
 var _ recordpin.Pinner = (*Pinner)(nil)
 
 func (p *Pinner) Name() string { return "myprovider" }
 
 func (p *Pinner) Pin(ctx context.Context, r recordpin.Record) (recordpin.Pinned, error) {
-    // upload r.Bytes (or the provider's wrapper), verify, return the exact bytes pinned
+    if err := r.Validate(); err != nil {
+        return recordpin.Pinned{}, err
+    }
+    // sign r.SHA256, send it with r.Tag, verify the receipt
 }
 ```
 
 **2.** Test it against a fake HTTP server (`httptest`), never the live
-service. Cover a fresh pin, a repeat pin of the same record, a hash or CID
-mismatch, a rate-limit response and a malformed response. Keep a golden test
-that fixes the expected CID or hash for one known record, so a change in
-encoding is caught.
+service: a fresh pin, a repeat pin, a rejected request, a rate limit, a
+malformed response, and a test that the request carries only the hash, the tag
+and the signature. Put a hand-run test against the provider's sandbox behind a
+build tag.
 
-**3.** Document it here under "Providers": what it pins (the record or a
-wrapper), its CID version, its limits and the options it needs.
+**3.** Add it to `pinners.New` and document it under "Providers".
 
 The general rules for contributing (branches, commits, lint, the CLA) are in
 [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 ## Providers
 
-None yet. Nirium, a Stellar-ecosystem service that wraps each record in a
-signed receipt document, is planned first as the default; a provider that pins the record
-bytes as they are (Filebase or a Kubo node) may follow.
+### Nirium Audit Trail (`RECORD_PINNING_PROVIDER=nirium`)
+
+The platform signs `nirium-audit-v1:<record sha256>` with its own Stellar
+Ed25519 record key and sends the hash, the tag and that signature to a Nirium
+node's `POST /api/audit/log`. The node pins them to IPFS and returns a CID and
+the key it verified. Nothing is written on chain. A record can be checked at
+https://nirium.xyz/verify (paste the CID, then choose the record file under
+"Compare with your file") or with
+`npx nirium-cli verify <cid> --hash <sha256> --require-signature`.
+
+Sandbox run, by hand:
+`go test -tags nirium_sandbox -run Sandbox -v ./pkg/recordpin/nirium/`
+
+Nirium is free during its beta, with notice before any pricing applies.
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RECORD_PINNING_PROVIDER` | empty (off) | `nirium` turns pinning on |
+| `RECORD_PINNING_REF_KEY` | none | hex key, at least 32 bytes, that digests payment references |
+| `RECORD_PINNING_ALLOW_MAINNET` | `false` | must be `true` to pin on the public network |
+| `NIRIUM_RECORD_SECRET_KEY` | none | the record key's Stellar secret seed |
+| `NIRIUM_AUDIT_URL` | `https://nirium-agent.fly.dev` (testnet) | the node; required on mainnet |
+
+**The record key** does one thing. Never reuse the treasury, admin, compliance
+or any borrower key, and never derive it from one. It holds no funds and needs
+no account on chain. Publish its public address so borrowers and lenders know
+which key to trust. Rotating means a new key going forward; old records stay
+valid under the key that signed them.
+
+**The reference key** never changes once records exist: a new key gives new
+digests, and old ones can no longer be matched to their payments.
+
+## What the trail proves, and what it doesn't
+
+- **Proves:** the holder of the record key declared, no later than the pin,
+  that this record existed with these exact bytes; and, through the chain, that
+  the records of a loan have not been reordered, dropped or changed since.
+- **Doesn't prove:** who was holding the phone, that the borrower understood
+  the terms, or that every event produced a record. Times are the platform's
+  own clock. Money movement itself is proven by the vault transactions and the
+  providers' own records, which the records point to.

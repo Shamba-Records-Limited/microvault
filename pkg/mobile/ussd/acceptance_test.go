@@ -21,13 +21,13 @@ func TestAcceptanceFor(t *testing.T) {
 	if !ok {
 		t.Fatal("no record for a shown disclosure")
 	}
-	raw, err := a.Encode()
+	sealed, err := a.Seal()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, personal := range []string{"254700000000", "12345678", "Wanjiru"} {
-		if strings.Contains(string(raw), personal) {
-			t.Errorf("record carries personal data %q: %s", personal, raw)
+		if strings.Contains(string(sealed.Bytes), personal) {
+			t.Errorf("record carries personal data %q: %s", personal, sealed.Bytes)
 		}
 	}
 	if a.Template != d.Template || a.MaxRepaymentLocal != d.MaxRepaymentLocal || a.DueDate != "2027-01-10" {

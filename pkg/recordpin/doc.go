@@ -1,9 +1,7 @@
-// Package recordpin pins small signed records to IPFS through a pluggable
+// Package recordpin pins the hash of a signed record through a pluggable
 // provider.
 //
-// A record's identity is the SHA-256 of its canonical bytes, never a CID:
-// providers may wrap the record in their own document before pinning, so the
-// same record can carry a different CID on each provider. Pinned.Document
-// holds the exact bytes a provider pinned, so they can be re-pinned elsewhere
-// under the same CID.
+// Only a record's SHA-256 and its tag ever leave the platform. The record
+// bytes stay with whoever built them; anyone later handed those bytes can hash
+// them and check the result against the pinned hash.
 package recordpin

@@ -2,9 +2,7 @@ package nirium
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,14 +15,14 @@ import (
 	"github.com/samber/oops"
 	"github.com/stellar/go-stellar-sdk/keypair"
 
-	"github.com/Shamba-Records-Limited/microvault/pkg/attest"
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
+	"github.com/Shamba-Records-Limited/microvault/pkg/recordpin"
 )
 
-func testAcceptance() attest.Acceptance {
-	return attest.NewAcceptance("MV7Q2K9XA", "Max APR 36%. Repay at most KES 1,030 by 10/01.\n1. Accept",
-		"loan_terms/en/0123456789ab", "en", 100000, "KES", 30, 103000,
-		time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 11, 9, 30, 0, 0, time.UTC))
+const testTag = "microvault-loan-acceptance-v1"
+
+func testRecord() recordpin.Record {
+	return recordpin.NewRecord([]byte(`{"version":"microvault-loan-acceptance-v1","loanReference":"MV7Q2K9XA"}`), testTag)
 }
 
 func newKey(t *testing.T) *keypair.Full {
@@ -74,34 +72,37 @@ func okReply(w http.ResponseWriter, req logRequest) {
 	})
 }
 
-func newRecorder(t *testing.T, url string, kp *keypair.Full) *Recorder {
+func newPinner(t *testing.T, url string, kp *keypair.Full) *Pinner {
 	t.Helper()
-	r, err := New(Config{BaseURL: url, SecretKey: kp.Seed()})
+	p, err := New(Config{BaseURL: url, SecretKey: kp.Seed()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r
+	return p
 }
 
-func TestRecordAcceptanceSuccess(t *testing.T) {
+func TestPinSuccess(t *testing.T) {
 	var calls atomic.Int32
-	srv := node(t, &calls, okReply)
+	var sent logRequest
+	srv := node(t, &calls, func(w http.ResponseWriter, req logRequest) {
+		sent = req
+		okReply(w, req)
+	})
 	defer srv.Close()
 	kp := newKey(t)
-	a := testAcceptance()
+	rec := testRecord()
 
-	got, err := newRecorder(t, srv.URL, kp).RecordAcceptance(context.Background(), a)
+	p := newPinner(t, srv.URL, kp)
+	got, err := p.Pin(context.Background(), rec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, _ := a.SHA256()
-	sum := sha256.Sum256(got.Record)
 	switch {
-	case got.RecordSHA256 != want || hex.EncodeToString(sum[:]) != want:
-		t.Errorf("record hash = %s, want %s", got.RecordSHA256, want)
-	case got.Signer != kp.Address():
+	case sent.Hash != rec.SHA256 || sent.Tag != testTag:
+		t.Errorf("sent hash %s tag %s, want %s %s", sent.Hash, sent.Tag, rec.SHA256, testTag)
+	case got.Signer != kp.Address() || p.Signer() != kp.Address():
 		t.Errorf("signer = %s, want %s", got.Signer, kp.Address())
-	case got.Reference == "" || got.Provider != ProviderName:
+	case got.CID == "" || got.Provider != ProviderName || p.Name() != ProviderName || got.PinnedAt.IsZero():
 		t.Errorf("receipt = %+v", got)
 	}
 	if calls.Load() != 1 {
@@ -109,29 +110,29 @@ func TestRecordAcceptanceSuccess(t *testing.T) {
 	}
 }
 
-func TestRecordAcceptanceRepeatedCallIsStable(t *testing.T) {
+func TestPinRepeatedCallIsStable(t *testing.T) {
 	var calls atomic.Int32
 	srv := node(t, &calls, okReply)
 	defer srv.Close()
-	r := newRecorder(t, srv.URL, newKey(t))
+	p := newPinner(t, srv.URL, newKey(t))
 
-	first, err := r.RecordAcceptance(context.Background(), testAcceptance())
+	first, err := p.Pin(context.Background(), testRecord())
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := r.RecordAcceptance(context.Background(), testAcceptance())
+	second, err := p.Pin(context.Background(), testRecord())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.RecordSHA256 != second.RecordSHA256 || first.Reference != second.Reference {
-		t.Errorf("same acceptance gave different receipts: %+v vs %+v", first, second)
+	if first.CID != second.CID {
+		t.Errorf("same record gave different CIDs: %s vs %s", first.CID, second.CID)
 	}
 	if calls.Load() != 2 {
 		t.Errorf("calls = %d, want one per call and no retries", calls.Load())
 	}
 }
 
-func TestRecordAcceptanceErrors(t *testing.T) {
+func TestPinErrors(t *testing.T) {
 	cases := []struct {
 		name string
 		code string
@@ -162,7 +163,7 @@ func TestRecordAcceptanceErrors(t *testing.T) {
 			var calls atomic.Int32
 			srv := node(t, &calls, tc.resp)
 			defer srv.Close()
-			_, err := newRecorder(t, srv.URL, newKey(t)).RecordAcceptance(context.Background(), testAcceptance())
+			_, err := newPinner(t, srv.URL, newKey(t)).Pin(context.Background(), testRecord())
 			var oe oops.OopsError
 			if !errors.As(err, &oe) || oe.Code() != tc.code {
 				t.Fatalf("err = %v, want code %s", err, tc.code)
@@ -174,22 +175,21 @@ func TestRecordAcceptanceErrors(t *testing.T) {
 	}
 }
 
-func TestRecordAcceptanceInvalidRecordNeverCallsNode(t *testing.T) {
+func TestPinInvalidRecordNeverCallsNode(t *testing.T) {
 	var calls atomic.Int32
 	srv := node(t, &calls, okReply)
 	defer srv.Close()
-	a := testAcceptance()
-	a.LoanReference = ""
-	_, err := newRecorder(t, srv.URL, newKey(t)).RecordAcceptance(context.Background(), a)
-	if !errors.Is(err, attest.ErrInvalidAcceptance) {
-		t.Fatalf("err = %v, want ErrInvalidAcceptance", err)
+	_, err := newPinner(t, srv.URL, newKey(t)).Pin(context.Background(), recordpin.Record{SHA256: "abc", Tag: testTag})
+	var oe oops.OopsError
+	if !errors.As(err, &oe) || oe.Code() != pkgErrors.CodeInvalidRecord {
+		t.Fatalf("err = %v, want invalid_record", err)
 	}
 	if calls.Load() != 0 {
 		t.Errorf("node was called for an invalid record")
 	}
 }
 
-func TestRecordAcceptanceTimeout(t *testing.T) {
+func TestPinTimeout(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -201,7 +201,7 @@ func TestRecordAcceptanceTimeout(t *testing.T) {
 	defer close(release) // runs first, so Close never waits on the handler
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, err := newRecorder(t, srv.URL, newKey(t)).RecordAcceptance(ctx, testAcceptance())
+	_, err := newPinner(t, srv.URL, newKey(t)).Pin(ctx, testRecord())
 	var oe oops.OopsError
 	if !errors.As(err, &oe) || oe.Code() != pkgErrors.CodeTransportFailed {
 		t.Fatalf("err = %v, want transport_failed", err)
@@ -225,12 +225,12 @@ func TestNewConfig(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			r, err := New(tc.cfg)
+			p, err := New(tc.cfg)
 			if (err == nil) != tc.ok {
 				t.Fatalf("New() err = %v, want ok=%v", err, tc.ok)
 			}
-			if tc.ok && tc.cfg.BaseURL == "" && r.baseURL != TestnetNodeURL {
-				t.Errorf("baseURL = %s, want the testnet node", r.baseURL)
+			if tc.ok && tc.cfg.BaseURL == "" && p.baseURL != TestnetNodeURL {
+				t.Errorf("baseURL = %s, want the testnet node", p.baseURL)
 			}
 		})
 	}
