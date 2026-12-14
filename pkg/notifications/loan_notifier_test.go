@@ -11,13 +11,12 @@ import (
 )
 
 type fakeNotifier struct {
-	to  string
-	msg string
-	err error
+	to, msg, kind, ref string
+	err                error
 }
 
-func (f *fakeNotifier) Send(_ context.Context, to, msg string) error {
-	f.to, f.msg = to, msg
+func (f *fakeNotifier) Send(_ context.Context, m Message) error {
+	f.to, f.msg, f.kind, f.ref = m.To, m.Body, m.Kind, m.Ref
 	return f.err
 }
 
@@ -171,6 +170,13 @@ func TestRepaymentReminderBranches(t *testing.T) {
 	_ = n.NotifyRepaymentReminder(context.Background(), overdue)
 	if !strings.Contains(fn.msg, "URGENT") {
 		t.Errorf("overdue msg = %q", fn.msg)
+	}
+
+	dueToday := base
+	dueToday.DueDate = ptr(time.Now().Add(6 * time.Hour))
+	_ = n.NotifyRepaymentReminder(context.Background(), dueToday)
+	if !strings.Contains(fn.msg, "due today") {
+		t.Errorf("due-today msg = %q, must not read as overdue before the due time", fn.msg)
 	}
 
 	soon := base

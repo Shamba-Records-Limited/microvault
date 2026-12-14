@@ -15,9 +15,10 @@ succeeds, fails, or has to be retried a different way.
 |---|---|---|
 | YellowCard | [yellowcard.md](./yellowcard.md) | Mobile money across multiple African countries. The default. |
 | Fonbnk | [fonbnk.md](./fonbnk.md) | Mobile money, competing with YellowCard on price |
+| Chipper | [chipper.md](./chipper.md) | Mobile money funded by a treasury USDC deposit; optional, competing on price |
 | MoneyGram | [moneygram.md](./moneygram.md) | SEP-24 anchor cash pickup at an agent |
 
-All three plug into the same internal `offramp.Provider` interface, so the loan
+All four plug into the same internal `offramp.Provider` interface, so the loan
 service treats them uniformly. The docs here describe each provider's own quirks.
 
 ## Which provider handles a payout
@@ -25,12 +26,18 @@ service treats them uniformly. The docs here describe each provider's own quirks
 Two decisions, in order.
 
 **The borrower picks the rail.** Mobile money or cash pickup, at the USSD menu.
-That is a rail choice, not a price one, and nothing overrides it.
+That is a rail choice, not a price one, and nothing overrides it. With
+`ENABLE_MOBILE_MONEY_BORROW=false` (unset is on) the menu is skipped and every
+new loan goes to cash pickup; an amount outside MoneyGram's corridor re-prompts
+the amount, and the loan adapter refuses a `mobile_money` request with
+`payout_rail_disabled`. Mobile-money loans already in flight keep running.
 
-**The relay picks the provider within mobile money.** When
-`ENABLE_PAYMENT_PROVIDER_RELAY_SWITCH` is on, YellowCard and Fonbnk are quoted
-concurrently and the better post-fee rate wins. Off, everything goes to
-YellowCard. See [Payment Relay](../relay/README.md).
+**The relay picks the provider within mobile money, before the borrow.** When
+`ENABLE_PAYMENT_PROVIDER_RELAY_SWITCH` is on, the configured sources are quoted
+at the loan's real amount when the borrower submits it. A Chipper win prices the
+loan at Chipper's own rate and pins the loan to Chipper; anything else keeps
+YellowCard and the shared rate. Off, everything goes to YellowCard. See
+[Payment Relay](../relay/README.md).
 
 Cash pickup always resolves to MoneyGram.
 
@@ -58,6 +65,36 @@ shape (interactive SEP-24, driven by a poller rather than webhooks), see
    instead (see
    [moneygram.md § Poller lifecycle](./moneygram.md#poller-lifecycle--what-each-status-does)).
 
+3. **Unwound payouts return the USDC to the Vault, once.** When a payout fails
+   and the crypto comes back, or never left, the borrowed USDC is repaid to
+   the Vault. Every path goes through one entry point in the credit module
+   (`DisbursementStatusAdapter.repayVault`, or `RepayVaultForLoan` for the
+   off-ramp initiate path), which:
+
+   - **claims** the repay with a compare-and-set on `vault_repay_status`
+     (`pending`), so two callers cannot both send it;
+   - **records the signed hash and `validUntil` before submitting**, so a
+     submit that never reports back can be looked up instead of resent;
+   - **caps** attempts at `VAULT_REPAY_MAX_ATTEMPTS` (default 5).
+
+   A submit with no definitive answer becomes `unknown` and keeps its hash; it
+   is never resent blindly. The **vault repay reconciler** (credit backend,
+   every `VAULT_REPAY_RECONCILE_INTERVAL`, default 10 minutes, under a Postgres
+   advisory lock) takes a loan over once `VAULT_REPAY_SETTLEMENT_WINDOW`
+   (default 1 hour) has passed:
+
+   - a recorded hash is settled from the ledger (`ResolveSubmitted`: succeeded,
+     failed, never landed, or outside RPC retention);
+   - a stale claim with no hash is parked as `unknown`;
+   - a `failed` repay is retried every `VAULT_REPAY_RETRY_BACKOFF` (default
+     1 hour).
+
+   Ops alerts on this path include `Vault repay attempts exhausted`,
+   `Vault repay outcome unknown`, `Vault repay outcome unresolvable` and
+   `Vault repay claim stale`, all on the page tier. This covers only the
+   treasury→Vault leg of an unwound disbursement. Borrower repayments,
+   including those settled through the OTC desk, never reach it.
+
 ## Conventions used across these docs
 
 - **Money is stored as whole minor units** (cents for fiat, stroops for USDC).
@@ -72,3 +109,5 @@ shape (interactive SEP-24, driven by a poller rather than webhooks), see
   and pollers. The off-ramp exposes interfaces that a host loan
   service implements. That service owns the loan database and lifecycle and is
   out of scope here.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

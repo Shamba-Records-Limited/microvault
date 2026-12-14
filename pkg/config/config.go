@@ -1,13 +1,19 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/telemetry"
+
+	"github.com/govalues/decimal"
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/network"
@@ -15,20 +21,41 @@ import (
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/loanref"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/airtel"
+	"github.com/Shamba-Records-Limited/microvault/pkg/payment/chipper"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/mpesa"
 )
 
 // Config holds all configuration for the application, composed of sub-configs.
 type Config struct {
-	Postgres   PostgresConfig
-	Redis      RedisConfig
-	Server     ServerConfig
-	Stellar    StellarConfig
-	Payments   PaymentsConfig
-	Mobile     MobileConfig
-	Auth       AuthConfig
-	Shortener  ShortenerConfig
-	Compliance ComplianceConfig
+	Postgres    PostgresConfig
+	Redis       RedisConfig
+	Server      ServerConfig
+	Stellar     StellarConfig
+	Payments    PaymentsConfig
+	Mobile      MobileConfig
+	Auth        AuthConfig
+	Shortener   ShortenerConfig
+	Compliance  ComplianceConfig
+	Attestation AttestationConfig
+}
+
+// AttestationConfig selects the provider that attests loan record hashes
+// (pkg/attest). Off when Provider is empty.
+type AttestationConfig struct {
+	// Provider is the provider name, from ATTESTATION_PROVIDER; empty is off.
+	Provider string
+	// AllowMainnet must be true to attest on the public network, from
+	// ATTESTATION_ALLOW_MAINNET.
+	AllowMainnet bool
+	// RefKey is the hex key that digests payment references in records, from
+	// ATTESTATION_REF_KEY.
+	RefKey string
+	// NiriumAuditURL is the Nirium node, from NIRIUM_AUDIT_URL; empty uses
+	// the testnet node, and is refused on mainnet.
+	NiriumAuditURL string
+	// NiriumRecordSecretKey is the record key seed, from
+	// NIRIUM_RECORD_SECRET_KEY. A key used for nothing else.
+	NiriumRecordSecretKey string
 }
 
 // PostgresConfig holds all database-related configuration.
@@ -81,6 +108,10 @@ type ServerConfig struct {
 	// PublicBaseURL is the externally-reachable origin used to build SMS
 	// short-links (e.g. https://microvault.outray.app). No trailing slash.
 	PublicBaseURL string
+	// PortalBaseURL is the admin portal's origin; the API servers redirect
+	// /login there. PORTAL_BASE_URL overrides the per-network default. No
+	// trailing slash.
+	PortalBaseURL string
 
 	// TrustedProxyCIDRs are the ingress hops whose X-Forwarded-For may be
 	// believed. Both binaries sit behind the same tunnel, so both read the
@@ -159,14 +190,53 @@ type StellarConfig struct {
 	// VaultWatchInterval is how often the vault watcher polls for new
 	// contract events. From VAULT_WATCH_INTERVAL, default 5 minutes.
 	VaultWatchInterval time.Duration
+
+	// ReserveAddress is the reserve account that receives penalty income and
+	// the origination-fee share, and funds write-off cushions. From
+	// RESERVE_ADDRESS; empty holds reserve credits in the ledger unsent.
+	ReserveAddress string
+
+	// VaultRepayMaxAttempts caps the inline treasury-to-vault repay attempts
+	// for an unwound disbursement before the reconciler takes the loan over.
+	// From VAULT_REPAY_MAX_ATTEMPTS, default 5.
+	VaultRepayMaxAttempts int
+	// VaultRepaySettlementWindow is how long a failed or in-flight repay is
+	// left to the off-ramp pollers before the reconciler acts on it. From
+	// VAULT_REPAY_SETTLEMENT_WINDOW (seconds), default 1 hour.
+	VaultRepaySettlementWindow time.Duration
+	// VaultRepayRetryBackoff spaces the reconciler's retries once a loan has
+	// exhausted VaultRepayMaxAttempts. From VAULT_REPAY_RETRY_BACKOFF
+	// (seconds), default 1 hour.
+	VaultRepayRetryBackoff time.Duration
+	// VaultRepayReconcileInterval is how often the reconciler looks for due
+	// repays. From VAULT_REPAY_RECONCILE_INTERVAL (seconds), default 10 minutes.
+	VaultRepayReconcileInterval time.Duration
+
+	// AccountHealMaxAttempts is how many failed heals an account may have
+	// before the one-time alert and the longer backoff. From
+	// ACCOUNT_HEAL_MAX_ATTEMPTS, default 5.
+	AccountHealMaxAttempts int
+	// AccountHealRetryAfter spaces heals below the cap. From
+	// ACCOUNT_HEAL_RETRY_AFTER (seconds), default 15 minutes.
+	AccountHealRetryAfter time.Duration
+	// AccountHealRetryBackoff spaces heals at or past the cap. From
+	// ACCOUNT_HEAL_RETRY_BACKOFF (seconds), default 1 hour.
+	AccountHealRetryBackoff time.Duration
+	// AccountHealPendingAfter is how old a pending account must be before the
+	// reconciler treats its registration goroutine as lost. From
+	// ACCOUNT_HEAL_PENDING_AFTER (seconds), default 15 minutes.
+	AccountHealPendingAfter time.Duration
+	// AccountHealInterval is how often the reconciler runs. From
+	// ACCOUNT_HEAL_INTERVAL (seconds), default 10 minutes.
+	AccountHealInterval time.Duration
 }
 
 // NewRpcClient creates a new instance of Stellar RPC Client to connect with Stellar's RPC Server
 func (c *StellarConfig) NewRpcClient() *rpcclient.Client {
 	// Create a HTTP client
-	httpClient := &http.Client{
+	httpClient := telemetry.Client(&http.Client{
 		Timeout: 15 * time.Second,
-	}
+	})
 
 	// Create RPC Client
 	client := rpcclient.NewClient(c.RpcURL, httpClient)
@@ -182,17 +252,113 @@ type YellowCardConfig struct {
 	BusinessName string // Registered business name with YellowCard
 }
 
+// Enabled reports whether YellowCard credentials are set.
+func (c YellowCardConfig) Enabled() bool { return c.PublicKey != "" && c.SecretKey != "" }
+
 // FonbnkConfig holds all Fonbnk-related configuration
 type FonbnkConfig struct {
-	ClientID     string
-	ClientSecret string
-	BaseURL      string
+	ClientID      string
+	ClientSecret  string
+	BaseURL       string
+	WebhookSecret string
+}
+
+// Enabled reports whether Fonbnk credentials are set.
+func (c FonbnkConfig) Enabled() bool { return c.ClientID != "" && c.ClientSecret != "" }
+
+// ChipperConfig configures the Chipper off-ramp. DepositAddress and
+// DepositMemo are the dashboard's Stellar USDC deposit target, pinned per
+// environment. MethodCodes maps a mobile money network code to a Chipper
+// payout method, e.g. MPESA=ke_mpesa.
+type ChipperConfig struct {
+	APIKey         string
+	BaseURL        string
+	WebhookSecret  string
+	DepositAddress string
+	DepositMemo    string
+	MethodCodes    map[string]string
+	FeeSchedule    *chipper.FeeSchedule
+	// FloatAlertUSDC is the USDC balance below which ops are alerted; nil
+	// leaves the float alert off.
+	FloatAlertUSDC *decimal.Decimal
+	// FeeReconcileInterval paces the fee reconciliation (default 24h).
+	FeeReconcileInterval time.Duration
+	// CollectionWatchInterval paces the re-read of settled repayments'
+	// collections for reversals and disputes (default 6h).
+	CollectionWatchInterval time.Duration
+}
+
+// Enabled reports whether a Chipper API key is set.
+func (c ChipperConfig) Enabled() bool { return c.APIKey != "" }
+
+// Validate requires the full Chipper setup once a key is set, since a
+// half-configured provider would deposit treasury funds it cannot pay out.
+func (c *ChipperConfig) Validate(serverEnv string) error {
+	if !c.Enabled() {
+		return nil
+	}
+	missing := []string{}
+	for key, value := range map[string]string{
+		"CHIPPER_WEBHOOK_SECRET":  c.WebhookSecret,
+		"CHIPPER_DEPOSIT_ADDRESS": c.DepositAddress,
+		"CHIPPER_DEPOSIT_MEMO":    c.DepositMemo,
+	} {
+		if value == "" {
+			missing = append(missing, key)
+		}
+	}
+	if len(c.MethodCodes) == 0 {
+		missing = append(missing, "CHIPPER_METHOD_CODES")
+	}
+	if c.FeeSchedule == nil {
+		missing = append(missing, "CHIPPER_FEE_SCHEDULE")
+	}
+	if serverEnv == "production" && os.Getenv("CHIPPER_BASE_URL") == "" {
+		missing = append(missing, "CHIPPER_BASE_URL")
+	}
+	if len(missing) > 0 {
+		slices.Sort(missing)
+		return fmt.Errorf("CHIPPER_API_KEY is set but %s are not", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// parseFloatAlert reads a non-negative USDC amount; set is false when raw is
+// empty, which turns the alert off.
+func parseFloatAlert(raw string) (amount decimal.Decimal, set bool, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return decimal.Zero, false, nil
+	}
+	d, err := decimal.Parse(raw)
+	if err != nil || d.IsNeg() {
+		return decimal.Zero, false, fmt.Errorf("CHIPPER_FLOAT_ALERT_USDC: expected a non-negative amount, got %q", raw)
+	}
+	return d, true, nil
+}
+
+// parseMethodCodes reads "MPESA=ke_mpesa,AIRTEL=ke_airtel".
+func parseMethodCodes(raw string) (map[string]string, error) {
+	codes := map[string]string{}
+	for pair := range strings.SplitSeq(raw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		momo, code, ok := strings.Cut(pair, "=")
+		momo, code = strings.TrimSpace(momo), strings.TrimSpace(code)
+		if !ok || momo == "" || code == "" {
+			return nil, fmt.Errorf("CHIPPER_METHOD_CODES entry %q is not NETWORK=method_code", pair)
+		}
+		codes[strings.ToUpper(momo)] = strings.ToLower(code)
+	}
+	return codes, nil
 }
 
 // ComplianceConfig holds the Elliptic AML client's configuration. Empty
 // values are valid at boot — matching every other provider's pattern here —
-// so screening simply fails until real credentials are set, per the source
-// design doc §15's "Elliptic is down" degradation.
+// so screening simply fails until real credentials are set: onboarding
+// stalls, nothing already approved changes.
 type ComplianceConfig struct {
 	EllipticAPIKey    string
 	EllipticAPISecret string
@@ -200,27 +366,97 @@ type ComplianceConfig struct {
 	EllipticBaseURL string
 	// ScreeningValidity is how long a screening stays current before the
 	// address counts as expired. Empty/zero uses the service's own default
-	// (90 days, source design doc §17 Q9's estimate).
+	// (90 days).
 	ScreeningValidity time.Duration
 
 	// ComplianceRoleSecretKey signs allow_depositor/disallow_depositor —
-	// deliberately a distinct key from AdminSecretKey/TreasurySecretKey, per
-	// the source design doc §9: "keeps the freeze key away from the
-	// configuration key." Held by the credit backend's on-chain writer
+	// deliberately a distinct key from AdminSecretKey/TreasurySecretKey, which
+	// keeps the freeze key away from the configuration key. Held by the credit backend's on-chain writer
 	// worker only, never by cmd/admin — see pkg/services/compliance's
 	// OnchainWriter doc comment.
 	ComplianceRoleSecretKey string
 
 	// OnchainWriterInterval is how often the on-chain writer worker polls
 	// for approvals/revocations still waiting on a chain write. Empty/zero
-	// uses a 1-minute default — this is the fast path (source design doc
-	// §17 Q4: revocation cannot wait), so it ticks far more often than the
+	// uses a 1-minute default — this is the fast path (revocation cannot
+	// wait), so it ticks far more often than the
 	// rescreening sweep.
 	OnchainWriterInterval time.Duration
 
 	// RescreenSweepInterval is how often the rescreening sweep looks for
 	// lapsed approvals. Empty/zero uses a 1-hour default.
 	RescreenSweepInterval time.Duration
+
+	// ScreeningProviders selects wallet and transaction screening: one or
+	// more of ScreeningProviderNames; several means the stricter verdict
+	// wins. Defaults to elliptic.
+	ScreeningProviders []string
+
+	MerkleAPIKey      string
+	MerkleBaseURL     string
+	MerkleReviewLevel int
+	MerkleRejectLevel int
+	// MerkleWebhookSecret is the key Compass sends in X-WEBHOOK-KEY.
+	MerkleWebhookSecret string
+
+	// Didit runs lender KYB and, when selected, wallet screening through
+	// the provider connected in Didit's console.
+	DiditAPIKey        string
+	DiditBaseURL       string
+	DiditKYBWorkflowID string
+	DiditWebhookSecret string
+	DiditReviewScore   int
+	DiditRejectScore   int
+}
+
+// Screening provider names for COMPLIANCE_SCREENING_PROVIDERS.
+const (
+	ScreeningElliptic = "elliptic"
+	ScreeningMerkle   = "merkle"
+	ScreeningDidit    = "didit"
+)
+
+// ScreeningProviderNames are the accepted COMPLIANCE_SCREENING_PROVIDERS values.
+var ScreeningProviderNames = []string{ScreeningElliptic, ScreeningMerkle, ScreeningDidit}
+
+// screeningProviders reads COMPLIANCE_SCREENING_PROVIDERS and checks each
+// selected provider has its credentials.
+func screeningProviders(c *ComplianceConfig) ([]string, error) {
+	names := splitEnv("COMPLIANCE_SCREENING_PROVIDERS", ",")
+	if len(names) == 0 {
+		return []string{ScreeningElliptic}, nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		n = strings.ToLower(n)
+		if !slices.Contains(ScreeningProviderNames, n) {
+			return nil, fmt.Errorf("COMPLIANCE_SCREENING_PROVIDERS: unknown provider %q (want %s)", n, strings.Join(ScreeningProviderNames, ", "))
+		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		switch n {
+		case ScreeningMerkle:
+			if c.MerkleAPIKey == "" {
+				return nil, fmt.Errorf("COMPLIANCE_SCREENING_PROVIDERS selects merkle but MERKLE_API_KEY is not set")
+			}
+		case ScreeningDidit:
+			if c.DiditAPIKey == "" {
+				return nil, fmt.Errorf("COMPLIANCE_SCREENING_PROVIDERS selects didit but DIDIT_API_KEY is not set")
+			}
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func levelInRange(key string, v, lo, hi int) error {
+	if v != 0 && (v < lo || v > hi) {
+		return fmt.Errorf("%s must be between %d and %d, got %d", key, lo, hi, v)
+	}
+	return nil
 }
 
 // MoneyGramConfig holds all MoneyGram-related configuration.
@@ -283,6 +519,7 @@ type MoneyGramConfig struct {
 type PaymentsConfig struct {
 	YellowCard YellowCardConfig
 	Fonbnk     FonbnkConfig
+	Chipper    ChipperConfig
 	MoneyGram  MoneyGramConfig
 	Mpesa      MpesaConfig
 	Airtel     AirtelConfig
@@ -309,6 +546,18 @@ type PaymentsConfig struct {
 	// rounds their cash-out principals before they are stored, borrowed, or
 	// sent on-chain. From ROUND_ANCHOR_AMOUNTS; unset is off.
 	RoundAnchorAmounts bool
+
+	// MobileMoneyBorrow offers mobile money (YellowCard/Fonbnk) as a loan
+	// payout rail. Off leaves cash pickup as the only rail for new loans; loans
+	// already in flight are unaffected. From ENABLE_MOBILE_MONEY_BORROW; unset
+	// is on.
+	MobileMoneyBorrow bool
+
+	// RepaymentRail picks who collects mobile money repayments:
+	// RepaymentRailOperator (default), each network's own API, or
+	// RepaymentRailChipper, which collects every network listed in
+	// CHIPPER_METHOD_CODES. From REPAYMENT_RAIL.
+	RepaymentRail string
 
 	// LoanReferencePrefix is the 2-character namespace prefix on generated loan
 	// references, defaulting to loanref.DefaultPrefix. From
@@ -343,9 +592,86 @@ func (c *AfricasTalkingConfig) ResolveSenderID() string {
 	return ""
 }
 
+// SMS providers a deployment can send through.
+const (
+	SMSProviderAfricasTalking = "africastalking"
+	SMSProviderMobileSasa     = "mobilesasa"
+)
+
+// MobileSasaConfig holds the Mobile Sasa SMS and USSD configuration.
+type MobileSasaConfig struct {
+	// APIToken is the mbs_ token sends authenticate with; it needs only the
+	// send-messages scope. From MOBILESASA_API_TOKEN.
+	APIToken string
+
+	// BaseURL overrides the API host. From MOBILESASA_BASE_URL; empty uses
+	// the production host, as the gateway has no sandbox.
+	BaseURL string
+
+	// SenderID is the approved sender name messages go out under. From
+	// MOBILESASA_SENDER_ID; case-sensitive.
+	SenderID string
+
+	// WebhookSecret is the team's webhook signing secret. From
+	// MOBILESASA_WEBHOOK_SECRET; when set, delivery reports and USSD steps
+	// must carry a valid signature as well as the callback token.
+	WebhookSecret string
+
+	// CallbackURL is sent with every message so its delivery reports reach
+	// this deployment, token included, so it must be https. From MOBILESASA_CALLBACK_URL; empty
+	// leaves reports on the account's callback URL.
+	CallbackURL string
+
+	// HTTPTimeout bounds one send. From MOBILESASA_HTTP_TIMEOUT (seconds);
+	// zero leaves the adapter's default.
+	HTTPTimeout time.Duration
+}
+
+// Validate checks that the chosen SMS provider has what it needs to send.
+func (c *MobileConfig) Validate() error {
+	switch c.SMSProvider {
+	case SMSProviderAfricasTalking:
+		return nil
+	case SMSProviderMobileSasa:
+		return c.MobileSasa.Validate()
+	default:
+		return fmt.Errorf("SMS_PROVIDER must be %s or %s, got %q", SMSProviderAfricasTalking, SMSProviderMobileSasa, c.SMSProvider)
+	}
+}
+
+// Validate checks the Mobile Sasa settings needed to send.
+func (c *MobileSasaConfig) Validate() error {
+	if c.APIToken == "" {
+		return errors.New("MOBILESASA_API_TOKEN must be set when SMS_PROVIDER is mobilesasa")
+	}
+	if c.SenderID == "" {
+		return errors.New("MOBILESASA_SENDER_ID must be set when SMS_PROVIDER is mobilesasa")
+	}
+	if c.BaseURL != "" {
+		if u, err := url.Parse(c.BaseURL); err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("MOBILESASA_BASE_URL must be an https URL, got %q", c.BaseURL)
+		}
+	}
+	if c.CallbackURL != "" {
+		u, err := url.Parse(c.CallbackURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return errors.New("MOBILESASA_CALLBACK_URL must be an absolute https URL")
+		}
+		if len(c.CallbackURL) > 255 {
+			return fmt.Errorf("MOBILESASA_CALLBACK_URL is %d characters; the gateway accepts at most 255", len(c.CallbackURL))
+		}
+	}
+	return nil
+}
+
 // MobileConfig holds all mobile-related configuration
 type MobileConfig struct {
 	AfricasTalking AfricasTalkingConfig
+	MobileSasa     MobileSasaConfig
+
+	// SMSProvider is the gateway outbound SMS go through. From SMS_PROVIDER;
+	// africastalking when unset.
+	SMSProvider string
 	// SessionTimeout is the Redis TTL for a USSD session, refreshed on each
 	// request. From USSD_SESSION_TIMEOUT (seconds); defaults to 5 minutes.
 	SessionTimeout time.Duration
@@ -353,6 +679,19 @@ type MobileConfig struct {
 	// USSDDialString is what a user dials to reach this deployment, stored
 	// complete with prefix and terminator.
 	USSDDialString string
+
+	// USSDCallbackToken is the shared secret the USSD gateway sends as the
+	// token query parameter. From USSD_CALLBACK_TOKEN; empty rejects all callbacks.
+	USSDCallbackToken string
+
+	// SMSCallbackToken is the shared secret the SMS gateway sends as the
+	// token query parameter on delivery reports. From SMS_CALLBACK_TOKEN;
+	// empty rejects all reports.
+	SMSCallbackToken string
+
+	// PilotAccessGate restricts registration and account access to active
+	// pilot_users rows. From ENABLE_PILOT_ACCESS_GATE; unset is off.
+	PilotAccessGate bool
 }
 
 type AuthConfig struct {
@@ -444,8 +783,14 @@ func New() (*Config, error) {
 
 	mpesaConsumerKey := os.Getenv("MPESA_CONSUMER_KEY")
 	mpesaConsumerSecret := os.Getenv("MPESA_CONSUMER_SECRET")
-	mpesaCollectionShortcode, _ := strconv.ParseUint(os.Getenv("MPESA_COLLECTION_SHORTCODE"), 10, 64)
-	mpesaDisbursementShortcode, _ := strconv.ParseUint(os.Getenv("MPESA_DISBURSEMENT_SHORTCODE"), 10, 64)
+	mpesaCollectionShortcode, err := envPositiveInt("MPESA_COLLECTION_SHORTCODE")
+	if err != nil {
+		return nil, err
+	}
+	mpesaDisbursementShortcode, err := envPositiveInt("MPESA_DISBURSEMENT_SHORTCODE")
+	if err != nil {
+		return nil, err
+	}
 	mpesaPasskey := os.Getenv("MPESA_PASSKEY")
 	mpesaInitiatorName := os.Getenv("MPESA_INITIATOR_NAME")
 	mpesaInitiatorPassword := os.Getenv("MPESA_INITIATOR_PASSWORD")
@@ -545,12 +890,34 @@ func New() (*Config, error) {
 		loanRefPrefix = v
 	}
 
+	if os.Getenv("REPAYMENT_RAIL_MPESA") != "" {
+		return nil, errors.New("REPAYMENT_RAIL_MPESA was replaced by REPAYMENT_RAIL (operator or chipper)")
+	}
+	repaymentRail, err := parseRepaymentRail(os.Getenv("REPAYMENT_RAIL"))
+	if err != nil {
+		return nil, err
+	}
 	enableRelaySwitch, err := envBool("ENABLE_PAYMENT_PROVIDER_RELAY_SWITCH")
 	if err != nil {
 		return nil, err
 	}
 
+	airtelSwitch, err := envBool("ENABLE_AIRTEL_MONEY_SWITCH")
+	if err != nil {
+		return nil, err
+	}
+
 	roundAnchor, err := envBool("ROUND_ANCHOR_AMOUNTS")
+	if err != nil {
+		return nil, err
+	}
+
+	mobileMoneyBorrow, err := envBoolDefault("ENABLE_MOBILE_MONEY_BORROW", true)
+	if err != nil {
+		return nil, err
+	}
+
+	pilotAccessGate, err := envBool("ENABLE_PILOT_ACCESS_GATE")
 	if err != nil {
 		return nil, err
 	}
@@ -600,6 +967,44 @@ func New() (*Config, error) {
 		return nil, err
 	}
 
+	vaultRepayMaxAttempts, err := envPositiveInt("VAULT_REPAY_MAX_ATTEMPTS")
+	if err != nil {
+		return nil, err
+	}
+	vaultRepayWindow, err := envSeconds("VAULT_REPAY_SETTLEMENT_WINDOW")
+	if err != nil {
+		return nil, err
+	}
+	vaultRepayBackoff, err := envSeconds("VAULT_REPAY_RETRY_BACKOFF")
+	if err != nil {
+		return nil, err
+	}
+	vaultRepayInterval, err := envSeconds("VAULT_REPAY_RECONCILE_INTERVAL")
+	if err != nil {
+		return nil, err
+	}
+
+	accountHealMaxAttempts, err := envPositiveInt("ACCOUNT_HEAL_MAX_ATTEMPTS")
+	if err != nil {
+		return nil, err
+	}
+	accountHealRetryAfter, err := envSeconds("ACCOUNT_HEAL_RETRY_AFTER")
+	if err != nil {
+		return nil, err
+	}
+	accountHealBackoff, err := envSeconds("ACCOUNT_HEAL_RETRY_BACKOFF")
+	if err != nil {
+		return nil, err
+	}
+	accountHealPendingAfter, err := envSeconds("ACCOUNT_HEAL_PENDING_AFTER")
+	if err != nil {
+		return nil, err
+	}
+	accountHealInterval, err := envSeconds("ACCOUNT_HEAL_INTERVAL")
+	if err != nil {
+		return nil, err
+	}
+
 	// Create a map of required variables to check
 	required := map[string]string{
 		"SERVER_ENVIRONMENT":        serverEnvironment,
@@ -618,8 +1023,6 @@ func New() (*Config, error) {
 		"YELLOW_CARD_SECRET_KEY":    ycSecretKey,
 		"YELLOW_CARD_BUSINESS_ID":   ycBusinessID,
 		"YELLOW_CARD_BUSINESS_NAME": ycBusinessName,
-		"FONBNK_CLIENT_ID":          fonbnkClientID,
-		"FONBNK_CLIENT_SECRET":      fonbnkClientSecret,
 		"TREASURY_SECRET_KEY":       treasurySecretKey,
 		"ADMIN_SECRET_KEY":          adminSecretKey,
 		"SERVER_SECRET_KEY":         serverSecretKey,
@@ -636,29 +1039,64 @@ func New() (*Config, error) {
 		}
 	}
 
-	// Handle non-required vars with defaults
-	redisDBNum, _ := strconv.Atoi(os.Getenv("REDIS_DB_NUMBER"))
-
-	// Parse idempotency TTL in seconds, default to 24 hours (86400 seconds)
-	idempotencyTTL := 24 * time.Hour
-	if ttlSeconds, err := strconv.Atoi(os.Getenv("REDIS_IDEMPOTENCY_TTL")); err == nil && ttlSeconds > 0 {
-		idempotencyTTL = time.Duration(ttlSeconds) * time.Second
+	redisDBNum, err := envNonNegativeInt64("REDIS_DB_NUMBER")
+	if err != nil {
+		return nil, err
 	}
-
-	// Parse USSD session timeout in seconds, default to 5 minutes (300 seconds)
-	ussdSessionTimeout := 5 * time.Minute
-	if secs, err := strconv.Atoi(os.Getenv("USSD_SESSION_TIMEOUT")); err == nil && secs > 0 {
-		ussdSessionTimeout = time.Duration(secs) * time.Second
+	idempotencyTTL, err := envSeconds("REDIS_IDEMPOTENCY_TTL")
+	if err != nil {
+		return nil, err
 	}
+	idempotencyTTL = firstNonZeroDuration(idempotencyTTL, 24*time.Hour)
+	ussdSessionTimeout, err := envSeconds("USSD_SESSION_TIMEOUT")
+	if err != nil {
+		return nil, err
+	}
+	ussdSessionTimeout = firstNonZeroDuration(ussdSessionTimeout, 5*time.Minute)
+	pinLockout, err := envSeconds("PIN_LOCKOUT_SECONDS")
+	if err != nil {
+		return nil, err
+	}
+	pinLockout = firstNonZeroDuration(pinLockout, 15*time.Minute)
 
 	ycBaseURL := firstNonEmpty(os.Getenv("YELLOW_CARD_BASE_URL"), os.Getenv("YELLOWCARD_BASE_URL"))
 	if ycBaseURL == "" {
 		ycBaseURL = "https://sandbox.api.yellowcard.io/business"
 	}
 
+	chipperMethodCodes, err := parseMethodCodes(os.Getenv("CHIPPER_METHOD_CODES"))
+	if err != nil {
+		return nil, err
+	}
+	floatAlert, floatAlertSet, err := parseFloatAlert(os.Getenv("CHIPPER_FLOAT_ALERT_USDC"))
+	if err != nil {
+		return nil, err
+	}
+	var chipperFloat *decimal.Decimal
+	if floatAlertSet {
+		chipperFloat = &floatAlert
+	}
+	chipperReconcile, err := envSeconds("CHIPPER_FEE_RECONCILE_INTERVAL")
+	if err != nil {
+		return nil, err
+	}
+	chipperWatch, err := envSeconds("CHIPPER_COLLECTION_WATCH_INTERVAL")
+	if err != nil {
+		return nil, err
+	}
+	var chipperFees *chipper.FeeSchedule
+	if raw := os.Getenv("CHIPPER_FEE_SCHEDULE"); raw != "" {
+		if chipperFees, err = chipper.ParseFeeSchedule(raw); err != nil {
+			return nil, fmt.Errorf("CHIPPER_FEE_SCHEDULE: %w", err)
+		}
+	}
+
 	fonbnkBaseURL := os.Getenv("FONBNK_BASE_URL")
 	if fonbnkBaseURL == "" {
-		fonbnkBaseURL = "https.sandbox-api.fonbnk.com"
+		if serverEnvironment == "production" && fonbnkClientID != "" {
+			return nil, fmt.Errorf("FONBNK_BASE_URL must be set in production; the default is the Fonbnk sandbox")
+		}
+		fonbnkBaseURL = "https://sandbox-api.fonbnk.com"
 	}
 
 	mobileSandboxMode, err := strconv.ParseBool(os.Getenv("AT_SANDBOX_MODE"))
@@ -671,6 +1109,15 @@ func New() (*Config, error) {
 		mobileBaseURL = "https://api.sandbox.africastalking.com/version1"
 	} else if mobileBaseURL == "" {
 		mobileBaseURL = "https://api.africastalking.com/version1"
+	}
+
+	smsProvider := strings.ToLower(strings.TrimSpace(os.Getenv("SMS_PROVIDER")))
+	if smsProvider == "" {
+		smsProvider = SMSProviderAfricasTalking
+	}
+	mobileSasaTimeout, err := envSeconds("MOBILESASA_HTTP_TIMEOUT")
+	if err != nil {
+		return nil, err
 	}
 
 	mobileSenderID := os.Getenv("AT_SENDER_ID")
@@ -687,6 +1134,14 @@ func New() (*Config, error) {
 	networkPassphrase := network.PublicNetworkPassphrase
 	if serverEnvironment == "development" {
 		networkPassphrase = network.TestNetworkPassphrase
+	}
+
+	portalBaseURL := strings.TrimRight(os.Getenv("PORTAL_BASE_URL"), "/")
+	if portalBaseURL == "" {
+		portalBaseURL = "https://portal.shambarecords.com"
+		if networkPassphrase == network.TestNetworkPassphrase {
+			portalBaseURL = "https://portal-testnet.shambarecords.com"
+		}
 	}
 
 	// Multi-Signature Configuration
@@ -714,6 +1169,16 @@ func New() (*Config, error) {
 		_, err := keypair.ParseAddress(usdcIssuer)
 		if err != nil {
 			return nil, fmt.Errorf("invalid USDC_ISSUER: %w", err)
+		}
+	}
+
+	reserveAddress := strings.TrimSpace(os.Getenv("RESERVE_ADDRESS"))
+	if reserveAddress != "" {
+		if !strkey.IsValidEd25519PublicKey(reserveAddress) {
+			return nil, fmt.Errorf("RESERVE_ADDRESS must be a G... account address")
+		}
+		if reserveAddress == treasuryPublicFromSecret(treasurySecretKey) {
+			return nil, fmt.Errorf("RESERVE_ADDRESS must differ from the treasury account")
 		}
 	}
 
@@ -783,6 +1248,42 @@ func New() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	screening := ComplianceConfig{
+		MerkleAPIKey:        os.Getenv("MERKLE_API_KEY"),
+		MerkleBaseURL:       os.Getenv("MERKLE_BASE_URL"),
+		MerkleWebhookSecret: os.Getenv("MERKLE_WEBHOOK_SECRET"),
+		DiditAPIKey:         os.Getenv("DIDIT_API_KEY"),
+		DiditBaseURL:        os.Getenv("DIDIT_BASE_URL"),
+		DiditKYBWorkflowID:  os.Getenv("DIDIT_KYB_WORKFLOW_ID"),
+		DiditWebhookSecret:  os.Getenv("DIDIT_WEBHOOK_SECRET"),
+	}
+	for _, f := range []struct {
+		key    string
+		dst    *int
+		lo, hi int
+	}{
+		{"MERKLE_REVIEW_LEVEL", &screening.MerkleReviewLevel, 1, 5},
+		{"MERKLE_REJECT_LEVEL", &screening.MerkleRejectLevel, 1, 5},
+		{"DIDIT_REVIEW_SCORE", &screening.DiditReviewScore, 1, 100},
+		{"DIDIT_REJECT_SCORE", &screening.DiditRejectScore, 1, 100},
+	} {
+		v, err := envPositiveInt(f.key)
+		if err != nil {
+			return nil, err
+		}
+		if err := levelInRange(f.key, v, f.lo, f.hi); err != nil {
+			return nil, err
+		}
+		*f.dst = v
+	}
+	if screening.ScreeningProviders, err = screeningProviders(&screening); err != nil {
+		return nil, err
+	}
+
+	attestationAllowMainnet, err := envBool("ATTESTATION_ALLOW_MAINNET")
+	if err != nil {
+		return nil, err
+	}
 
 	// Return the populated config struct
 	return &Config{
@@ -799,7 +1300,7 @@ func New() (*Config, error) {
 			Host:           redisHost,
 			Port:           redisPort,
 			Password:       redisPassword,
-			DBNumber:       redisDBNum,
+			DBNumber:       int(redisDBNum),
 			IdempotencyTTL: idempotencyTTL,
 		},
 		Server: ServerConfig{
@@ -808,6 +1309,7 @@ func New() (*Config, error) {
 			CoreServerPort:    coreServerPort,
 			CreditServerPort:  creditServerPort,
 			PublicBaseURL:     strings.TrimRight(os.Getenv("PUBLIC_BASE_URL"), "/"),
+			PortalBaseURL:     portalBaseURL,
 			TrustedProxyCIDRs: splitEnv("TRUSTED_PROXY_CIDRS", ","),
 		},
 		Shortener: ShortenerConfig{
@@ -833,11 +1335,25 @@ func New() (*Config, error) {
 			ContractID:              contractID,
 			AccountIndexBase:        accountIndexBase,
 			VaultWatchInterval:      firstNonZeroDuration(vaultWatchInterval, 5*time.Minute),
+
+			ReserveAddress:              reserveAddress,
+			VaultRepayMaxAttempts:       firstNonZeroInt(vaultRepayMaxAttempts, 5),
+			VaultRepaySettlementWindow:  firstNonZeroDuration(vaultRepayWindow, time.Hour),
+			VaultRepayRetryBackoff:      firstNonZeroDuration(vaultRepayBackoff, time.Hour),
+			VaultRepayReconcileInterval: firstNonZeroDuration(vaultRepayInterval, 10*time.Minute),
+
+			AccountHealMaxAttempts:  firstNonZeroInt(accountHealMaxAttempts, 5),
+			AccountHealRetryAfter:   firstNonZeroDuration(accountHealRetryAfter, 15*time.Minute),
+			AccountHealRetryBackoff: firstNonZeroDuration(accountHealBackoff, time.Hour),
+			AccountHealPendingAfter: firstNonZeroDuration(accountHealPendingAfter, 15*time.Minute),
+			AccountHealInterval:     firstNonZeroDuration(accountHealInterval, 10*time.Minute),
 		},
 		Payments: PaymentsConfig{
 			EntryFXBufferPct:          entryFXBuffer,
 			EnableProviderRelaySwitch: enableRelaySwitch,
+			RepaymentRail:             repaymentRail,
 			RoundAnchorAmounts:        roundAnchor,
+			MobileMoneyBorrow:         mobileMoneyBorrow,
 			LoanReferencePrefix:       loanRefPrefix,
 			Mpesa: MpesaConfig{
 				ConsumerKey:           mpesaConsumerKey,
@@ -872,6 +1388,7 @@ func New() (*Config, error) {
 			Airtel: AirtelConfig{
 				ClientID:             os.Getenv("AIRTEL_CLIENT_ID"),
 				ClientSecret:         os.Getenv("AIRTEL_CLIENT_SECRET"),
+				EnableSwitch:         airtelSwitch,
 				Environment:          airtelEnvironment,
 				Country:              airtelCountry,
 				Currency:             airtelCurrency,
@@ -896,9 +1413,23 @@ func New() (*Config, error) {
 				BusinessName: ycBusinessName,
 			},
 			Fonbnk: FonbnkConfig{
-				ClientID:     fonbnkClientID,
-				ClientSecret: fonbnkClientSecret,
-				BaseURL:      fonbnkBaseURL,
+				ClientID:      fonbnkClientID,
+				ClientSecret:  fonbnkClientSecret,
+				BaseURL:       fonbnkBaseURL,
+				WebhookSecret: os.Getenv("FONBNK_WEBHOOK_SECRET"),
+			},
+			Chipper: ChipperConfig{
+				APIKey:               os.Getenv("CHIPPER_API_KEY"),
+				BaseURL:              firstNonEmpty(os.Getenv("CHIPPER_BASE_URL"), chipper.SandboxBaseURL),
+				WebhookSecret:        os.Getenv("CHIPPER_WEBHOOK_SECRET"),
+				DepositAddress:       os.Getenv("CHIPPER_DEPOSIT_ADDRESS"),
+				DepositMemo:          os.Getenv("CHIPPER_DEPOSIT_MEMO"),
+				MethodCodes:          chipperMethodCodes,
+				FeeSchedule:          chipperFees,
+				FloatAlertUSDC:       chipperFloat,
+				FeeReconcileInterval: firstNonZeroDuration(chipperReconcile, 24*time.Hour),
+
+				CollectionWatchInterval: firstNonZeroDuration(chipperWatch, 6*time.Hour),
 			},
 			MoneyGram: MoneyGramConfig{
 				HomeDomain:        mgHomeDomain,
@@ -939,15 +1470,27 @@ func New() (*Config, error) {
 				Shortcode:   mobileShortcode,
 				HTTPTimeout: mobileHTTPTimeout,
 			},
-			SessionTimeout: ussdSessionTimeout,
-			USSDDialString: ussdDialString,
+			MobileSasa: MobileSasaConfig{
+				APIToken:      os.Getenv("MOBILESASA_API_TOKEN"),
+				BaseURL:       os.Getenv("MOBILESASA_BASE_URL"),
+				SenderID:      os.Getenv("MOBILESASA_SENDER_ID"),
+				WebhookSecret: os.Getenv("MOBILESASA_WEBHOOK_SECRET"),
+				CallbackURL:   os.Getenv("MOBILESASA_CALLBACK_URL"),
+				HTTPTimeout:   mobileSasaTimeout,
+			},
+			SMSProvider:       smsProvider,
+			SessionTimeout:    ussdSessionTimeout,
+			USSDDialString:    ussdDialString,
+			USSDCallbackToken: os.Getenv("USSD_CALLBACK_TOKEN"),
+			SMSCallbackToken:  os.Getenv("SMS_CALLBACK_TOKEN"),
+			PilotAccessGate:   pilotAccessGate,
 		},
 		Auth: AuthConfig{
 			JWTSecret:           jwtSecret,
 			JWTExpiration:       time.Hour * 24,
 			JWTRefreshWindow:    time.Hour * 1,
 			ChallengeExpiration: time.Hour * 5,
-			PINLockoutDuration:  parsePINLockout(),
+			PINLockoutDuration:  pinLockout,
 		},
 		Compliance: ComplianceConfig{
 			EllipticAPIKey:          ellipticAPIKey,
@@ -957,17 +1500,27 @@ func New() (*Config, error) {
 			ComplianceRoleSecretKey: complianceRoleSecretKey,
 			OnchainWriterInterval:   firstNonZeroDuration(onchainWriterInterval, time.Minute),
 			RescreenSweepInterval:   firstNonZeroDuration(rescreenSweepInterval, time.Hour),
+			ScreeningProviders:      screening.ScreeningProviders,
+			MerkleAPIKey:            screening.MerkleAPIKey,
+			MerkleBaseURL:           screening.MerkleBaseURL,
+			MerkleReviewLevel:       screening.MerkleReviewLevel,
+			MerkleRejectLevel:       screening.MerkleRejectLevel,
+			MerkleWebhookSecret:     screening.MerkleWebhookSecret,
+			DiditAPIKey:             screening.DiditAPIKey,
+			DiditBaseURL:            screening.DiditBaseURL,
+			DiditKYBWorkflowID:      screening.DiditKYBWorkflowID,
+			DiditWebhookSecret:      screening.DiditWebhookSecret,
+			DiditReviewScore:        screening.DiditReviewScore,
+			DiditRejectScore:        screening.DiditRejectScore,
+		},
+		Attestation: AttestationConfig{
+			Provider:              strings.ToLower(strings.TrimSpace(os.Getenv("ATTESTATION_PROVIDER"))),
+			AllowMainnet:          attestationAllowMainnet,
+			RefKey:                os.Getenv("ATTESTATION_REF_KEY"),
+			NiriumAuditURL:        os.Getenv("NIRIUM_AUDIT_URL"),
+			NiriumRecordSecretKey: os.Getenv("NIRIUM_RECORD_SECRET_KEY"),
 		},
 	}, nil
-}
-
-// parsePINLockout reads PIN_LOCKOUT_SECONDS from the environment.
-// Defaults to 900 (15 minutes) if unset or invalid.
-func parsePINLockout() time.Duration {
-	if s, err := strconv.Atoi(os.Getenv("PIN_LOCKOUT_SECONDS")); err == nil && s > 0 {
-		return time.Duration(s) * time.Second
-	}
-	return 15 * time.Minute
 }
 
 // envBool reads a boolean, false when unset. Unlike the multi-sig flags this
@@ -982,6 +1535,14 @@ func envBool(key string) (bool, error) {
 		return false, fmt.Errorf("error parsing %s: expected a boolean, got %q", key, raw)
 	}
 	return v, nil
+}
+
+// envBoolDefault reads a boolean, def when unset.
+func envBoolDefault(key string, def bool) (bool, error) {
+	if os.Getenv(key) == "" {
+		return def, nil
+	}
+	return envBool(key)
 }
 
 func envSeconds(key string) (time.Duration, error) {
@@ -1364,6 +1925,12 @@ type AirtelConfig struct {
 	ClientID     string
 	ClientSecret string
 
+	// EnableSwitch offers the rail to borrowers for new repayments. Off hides it
+	// from the repay menu while the pollers and callback keep settling any
+	// repayment already in flight. From ENABLE_AIRTEL_MONEY_SWITCH; unset is
+	// off.
+	EnableSwitch bool
+
 	// Environment selects the Airtel deployment: staging or production.
 	Environment airtel.Environment
 
@@ -1455,6 +2022,65 @@ func (c AirtelConfig) AirtelCallbackURL() string {
 // code path is wired behind it.
 func (c AirtelConfig) Enabled() bool { return c.ClientID != "" && c.ClientSecret != "" }
 
+// Enabled reports whether M-Pesa credentials are set.
+func (c MpesaConfig) Enabled() bool { return c.ConsumerKey != "" && c.ConsumerSecret != "" }
+
+// ValidateIfEnabled validates the config when Daraja is configured. Half a
+// credential pair is an error rather than a quietly disabled rail.
+func (c *MpesaConfig) ValidateIfEnabled(serverEnv string) error {
+	if (c.ConsumerKey == "") != (c.ConsumerSecret == "") {
+		return fmt.Errorf("MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET must be set together")
+	}
+	if !c.Enabled() {
+		return nil
+	}
+	return c.Validate(serverEnv)
+}
+
+// Enabled reports whether a MoneyGram anchor is configured.
+func (c MoneyGramConfig) Enabled() bool { return c.HomeDomain != "" }
+
+// Payment provider identifiers, matching the off-ramp and cash-in registries.
+const (
+	ProviderYellowCard = "yellowcard"
+	ProviderFonbnk     = "fonbnk"
+	ProviderChipper    = "chipper"
+	ProviderMoneyGram  = "moneygram"
+	ProviderMpesa      = "mpesa"
+	ProviderAirtel     = "airtel"
+)
+
+// EnabledProviders lists the configured payment providers. Anything absent
+// is neither wired by the credit service nor shown in the admin portal.
+func (c PaymentsConfig) EnabledProviders() []string {
+	enabled := []string{}
+	for _, p := range []struct {
+		id string
+		on bool
+	}{
+		{ProviderMoneyGram, c.MoneyGram.Enabled()},
+		{ProviderYellowCard, c.YellowCard.Enabled()},
+		{ProviderFonbnk, c.Fonbnk.Enabled()},
+		{ProviderChipper, c.Chipper.Enabled()},
+		{ProviderMpesa, c.Mpesa.Enabled()},
+		{ProviderAirtel, c.Airtel.Enabled()},
+	} {
+		if p.on {
+			enabled = append(enabled, p.id)
+		}
+	}
+	return enabled
+}
+
+// ProviderEnabled reports whether one provider is configured.
+func (c PaymentsConfig) ProviderEnabled(id string) bool {
+	return slices.Contains(c.EnabledProviders(), id)
+}
+
+// Offered reports whether new repayments may use the rail: configured and
+// switched on.
+func (c AirtelConfig) Offered() bool { return c.Enabled() && c.EnableSwitch }
+
 // Validate checks the Airtel settings, requiring in production what may be
 // absent in development.
 func (c *AirtelConfig) Validate(serverEnv string) error {
@@ -1529,4 +2155,71 @@ func firstNonZeroInt(v, fallback int) int {
 		return fallback
 	}
 	return v
+}
+
+// treasuryPublicFromSecret returns the account address of a secret seed, or
+// "" if it does not parse.
+func treasuryPublicFromSecret(secret string) string {
+	kp, err := keypair.ParseFull(secret)
+	if err != nil {
+		return ""
+	}
+	return kp.Address()
+}
+
+// Repayment rails.
+const (
+	RepaymentRailOperator = "operator"
+	RepaymentRailChipper  = "chipper"
+)
+
+// RepaymentNetworks are the mobile money networks a borrower can repay from,
+// as CHIPPER_METHOD_CODES names them.
+var RepaymentNetworks = []string{"MPESA", "AIRTEL"}
+
+func parseRepaymentRail(raw string) (string, error) {
+	switch rail := strings.ToLower(strings.TrimSpace(raw)); rail {
+	case "":
+		return RepaymentRailOperator, nil
+	case RepaymentRailOperator, RepaymentRailChipper:
+		return rail, nil
+	default:
+		return "", fmt.Errorf("REPAYMENT_RAIL must be %q or %q, got %q", RepaymentRailOperator, RepaymentRailChipper, raw)
+	}
+}
+
+func (p PaymentsConfig) hasCollectionFee(code string) bool {
+	if p.Chipper.FeeSchedule == nil {
+		return false
+	}
+	_, ok := p.Chipper.FeeSchedule.CollectionRule(code)
+	return ok
+}
+
+// ChipperCollects reports whether Chipper collects repayments from momo,
+// a network such as "MPESA".
+func (p PaymentsConfig) ChipperCollects(momo string) bool {
+	return p.RepaymentRail == RepaymentRailChipper && p.Chipper.MethodCodes[strings.ToUpper(momo)] != ""
+}
+
+// ValidateRepaymentRails refuses a rail whose provider is not configured.
+func (p PaymentsConfig) ValidateRepaymentRails() error {
+	if p.RepaymentRail != RepaymentRailChipper {
+		return nil
+	}
+	if !p.Chipper.Enabled() {
+		return errors.New("REPAYMENT_RAIL=chipper needs CHIPPER_API_KEY")
+	}
+	if !slices.ContainsFunc(RepaymentNetworks, p.ChipperCollects) {
+		return fmt.Errorf("REPAYMENT_RAIL=chipper needs CHIPPER_METHOD_CODES to list one of %s", strings.Join(RepaymentNetworks, ", "))
+	}
+	for _, momo := range RepaymentNetworks {
+		if !p.ChipperCollects(momo) {
+			continue
+		}
+		if !p.hasCollectionFee(p.Chipper.MethodCodes[momo]) {
+			return fmt.Errorf("REPAYMENT_RAIL=chipper needs a collections fee for %s in CHIPPER_FEE_SCHEDULE", p.Chipper.MethodCodes[momo])
+		}
+	}
+	return nil
 }

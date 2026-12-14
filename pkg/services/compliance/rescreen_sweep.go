@@ -5,18 +5,20 @@ import (
 	"log/slog"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/Shamba-Records-Limited/microvault/pkg/telemetry"
+
 	"github.com/Shamba-Records-Limited/microvault/pkg/models"
 	"github.com/Shamba-Records-Limited/microvault/pkg/repository"
 )
 
 // rescreenSweepBatchSize bounds one tick's rescreens. At institutional
-// depositor cardinality this is generous — the source design doc §3 notes
-// Elliptic's 500-requests-per-minute limit is "generous for our volume"
-// even for a full sweep; one address per synchronous call, well within it.
+// depositor cardinality this is generous: Elliptic allows 500 requests per
+// minute, and a full sweep is one address per synchronous call.
 const rescreenSweepBatchSize = 50
 
-// RescreenSweep is the source design doc §6's "our own sweep": neither of
-// Elliptic's own rescreening mechanisms (three rescreens over a window, or
+// RescreenSweep is our own sweep: neither of Elliptic's own rescreening mechanisms (three rescreens over a window, or
 // retries on a failed call) amount to standing monitoring, so an allowlist
 // that gates money needs its own scheduled walk of every address whose
 // screening has gone stale.
@@ -62,13 +64,13 @@ func (s *RescreenSweep) Start(ctx context.Context) {
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
 
-	s.logger.Info("starting", "interval", s.interval)
+	s.logger.InfoContext(ctx, "starting", "interval", s.interval)
 	s.tick(ctx)
 
 	for {
 		select {
 		case <-ctx.Done():
-			s.logger.Info("shutting down")
+			s.logger.InfoContext(ctx, "shutting down")
 			return
 		case <-ticker.C:
 			s.tick(ctx)
@@ -86,20 +88,27 @@ func (s *RescreenSweep) Start(ctx context.Context) {
 func (s *RescreenSweep) tick(ctx context.Context) {
 	touched, err := s.repo.MarkExpiredAddresses(ctx)
 	if err != nil {
-		s.logger.Error("could not mark expired addresses", "error", err)
+		s.logger.ErrorContext(ctx, "could not mark expired addresses", "error", err)
 	} else if touched > 0 {
-		s.logger.Info("marked addresses expired", "count", touched)
+		s.logger.InfoContext(ctx, "marked addresses expired", "count", touched)
 	}
 
 	addrs, err := s.repo.ListAddressesByStatus(ctx, []string{string(models.AddressStatusExpired)}, rescreenSweepBatchSize, 0)
 	if err != nil {
-		s.logger.Error("could not list expired addresses to rescreen", "error", err)
+		s.logger.ErrorContext(ctx, "could not list expired addresses to rescreen", "error", err)
 		return
 	}
 	for _, addr := range addrs {
-		if err := s.service.ScreenAndRecord(ctx, addr.ID); err != nil {
-			s.logger.Error("rescreen failed, address stays expired until the next sweep",
-				"address_id", addr.ID, "error", err)
-		}
+		s.rescreen(ctx, addr.ID)
+	}
+}
+
+func (s *RescreenSweep) rescreen(ctx context.Context, addressID string) {
+	ctx, span := telemetry.StartRoot(ctx, "compliance.rescreen", attribute.String("address_id", addressID))
+	defer span.End()
+	if err := s.service.ScreenAndRecord(ctx, addressID); err != nil {
+		telemetry.RecordError(span, err)
+		s.logger.ErrorContext(ctx, "rescreen failed, address stays expired until the next sweep",
+			"address_id", addressID, "error", err)
 	}
 }

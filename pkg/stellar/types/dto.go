@@ -1,6 +1,9 @@
 package types
 
 import (
+	"context"
+	"time"
+
 	"github.com/stellar/go-stellar-sdk/keypair"
 )
 
@@ -53,7 +56,8 @@ type SponsoredPaymentTransactionResponse struct {
 // to an external Stellar address.
 type SendUSDCRequest struct {
 	Destination string // Stellar address to send USDC to
-	Memo        string // Text memo
+	Memo        string // empty sends no memo
+	MemoType    string // "text", "id" or "hash"
 	Amount      int64  // Amount in stroops (USDC * 10^7)
 }
 
@@ -80,7 +84,7 @@ type BorrowResponse struct {
 	AmountBorrowed   int64
 	RecipientAddress string
 	EventRecipient   string // Child account address extracted from the on-chain Borrowed event
-	BorrowIndex      int64  // Borrow index at time of borrow (WAD scale, 1e18 = 1.0)
+	BorrowIndex      I128   // Borrow index at time of borrow (WAD scale, 1e18 = 1.0); zero if it could not be read
 	Ledger           int64
 	Status           string
 	ContractID       string
@@ -90,6 +94,11 @@ type BorrowResponse struct {
 // RepayRequest represents a request to repay borrowed funds
 type RepayRequest struct {
 	Amount int64 // Amount to repay in smallest unit (stroops)
+
+	// OnSigned, when set, runs after signing and before submission with the
+	// transaction hash and the end of its validity window. An error aborts
+	// the submission, so nothing reaches the network that was not recorded.
+	OnSigned func(ctx context.Context, txHash string, validUntil time.Time) error
 }
 
 // RepayForRequest represents a request to repay borrowed funds on behalf of a
@@ -111,6 +120,13 @@ type RepayResponse struct {
 	Status           string
 	ContractID       string
 	ContractFunction string
+}
+
+// ProcessQueueResponse represents the result of filling the withdrawal queue.
+type ProcessQueueResponse struct {
+	TxHash  string
+	Touched uint32 // Requests filled, returned or skipped
+	Ledger  int64
 }
 
 // BumpYieldRequest represents a request to contribute assets to the vault

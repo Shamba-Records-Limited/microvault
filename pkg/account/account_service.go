@@ -3,7 +3,7 @@ package account
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"slices"
 
 	"gorm.io/gorm"
@@ -36,6 +36,7 @@ var validChainStatuses = map[string]bool{
 	models.ChainStatusConfirmed: true,
 	models.ChainStatusFailed:    true,
 	models.ChainStatusUnknown:   true,
+	models.ChainStatusConflict:  true,
 }
 
 // Service defines the interface for account business logic operations
@@ -85,7 +86,6 @@ func (s *service) Create(ctx context.Context, req CreateAccountRequest) (*Accoun
 		if errors.Is(err, repository.ErrUserNotFound) {
 			return nil, services.ErrNotFound
 		}
-		log.Printf("Create: failed to get user: %v", err)
 		return nil, err
 	}
 
@@ -95,14 +95,12 @@ func (s *service) Create(ctx context.Context, req CreateAccountRequest) (*Accoun
 		return nil, ErrPublicKeyAlreadyExists
 	}
 	if !errors.Is(err, repository.ErrAccountNotFound) {
-		log.Printf("Create: failed to check public key uniqueness: %v", err)
 		return nil, err
 	}
 
 	// Get next account index for the user
 	accountIndex, err := s.repo.GetNextAccountIndex(ctx, req.UserID)
 	if err != nil {
-		log.Printf("Create: failed to get next account index: %v", err)
 		return nil, err
 	}
 
@@ -118,7 +116,6 @@ func (s *service) Create(ctx context.Context, req CreateAccountRequest) (*Accoun
 
 	// Create account in database
 	if err := s.repo.Create(ctx, account); err != nil {
-		log.Printf("Create: failed to create account: %v", err)
 		return nil, err
 	}
 
@@ -148,7 +145,6 @@ func (s *service) CreateWithTx(ctx context.Context, tx *gorm.DB, req CreateAccou
 		return nil, ErrPublicKeyAlreadyExists
 	}
 	if !errors.Is(result.Error, gorm.ErrRecordNotFound) {
-		log.Printf("CreateWithTx: failed to check public key uniqueness: %v", result.Error)
 		return nil, result.Error
 	}
 
@@ -157,16 +153,15 @@ func (s *service) CreateWithTx(ctx context.Context, tx *gorm.DB, req CreateAccou
 	if req.AccountIndex != nil {
 		// Use provided account index (caller already fetched it within the transaction)
 		accountIndex = *req.AccountIndex
-		log.Printf("CreateWithTx: using provided account index %d", accountIndex)
+		slog.InfoContext(ctx, "CreateWithTx: using provided account index", slog.Int("account_index", accountIndex))
 	} else {
 		// Get next account index within the transaction
 		var err error
 		accountIndex, err = s.repo.GetNextAccountIndexWithTx(ctx, tx)
 		if err != nil {
-			log.Printf("CreateWithTx: failed to get next account index: %v", err)
 			return nil, err
 		}
-		log.Printf("CreateWithTx: fetched account index %d", accountIndex)
+		slog.InfoContext(ctx, "CreateWithTx: fetched account index", slog.Int("account_index", accountIndex))
 	}
 
 	// Create account model. chain_status starts pending: the row commits before
@@ -181,7 +176,6 @@ func (s *service) CreateWithTx(ctx context.Context, tx *gorm.DB, req CreateAccou
 
 	// Create account in database
 	if err := s.repo.CreateWithTx(ctx, tx, account); err != nil {
-		log.Printf("CreateWithTx: failed to create account: %v", err)
 		return nil, err
 	}
 
@@ -195,7 +189,6 @@ func (s *service) GetByID(ctx context.Context, id string) (*AccountResponse, err
 		if errors.Is(err, repository.ErrAccountNotFound) {
 			return nil, ErrAccountNotFound
 		}
-		log.Printf("GetByID: failed to get account: %v", err)
 		return nil, err
 	}
 
@@ -209,7 +202,6 @@ func (s *service) GetByPublicKey(ctx context.Context, publicKey string) (*Accoun
 		if errors.Is(err, repository.ErrAccountNotFound) {
 			return nil, ErrAccountNotFound
 		}
-		log.Printf("GetByPublicKey: failed to get account: %v", err)
 		return nil, err
 	}
 
@@ -224,7 +216,6 @@ func (s *service) GetByUserID(ctx context.Context, userID string) (*AccountRespo
 		if errors.Is(err, repository.ErrUserNotFound) {
 			return nil, services.ErrNotFound
 		}
-		log.Printf("GetByUserID: failed to get user: %v", err)
 		return nil, err
 	}
 
@@ -234,7 +225,6 @@ func (s *service) GetByUserID(ctx context.Context, userID string) (*AccountRespo
 		if errors.Is(err, repository.ErrAccountNotFound) {
 			return nil, ErrAccountNotFound
 		}
-		log.Printf("GetByUserID: failed to get account: %v", err)
 		return nil, err
 	}
 
@@ -249,14 +239,12 @@ func (s *service) GetNextAccountIndex(ctx context.Context, userID string) (int, 
 		if errors.Is(err, repository.ErrUserNotFound) {
 			return 0, services.ErrNotFound
 		}
-		log.Printf("GetNextAccountIndex: failed to get user: %v", err)
 		return 0, err
 	}
 
 	// Get next account index
 	accountIndex, err := s.repo.GetNextAccountIndex(ctx, userID)
 	if err != nil {
-		log.Printf("GetNextAccountIndex: failed to get next account index: %v", err)
 		return 0, err
 	}
 
@@ -268,7 +256,6 @@ func (s *service) GetNextAccountIndexWithTx(ctx context.Context, tx *gorm.DB) (i
 	// Get next account index from repository
 	accountIndex, err := s.repo.GetNextAccountIndexWithTx(ctx, tx)
 	if err != nil {
-		log.Printf("GetNextAccountIndexWithTx: failed to get next account index: %v", err)
 		return 0, err
 	}
 
@@ -288,7 +275,6 @@ func (s *service) UpdateStatus(ctx context.Context, id string, req UpdateAccount
 		if errors.Is(err, repository.ErrAccountNotFound) {
 			return nil, ErrAccountNotFound
 		}
-		log.Printf("UpdateStatus: failed to get account: %v", err)
 		return nil, err
 	}
 
@@ -307,7 +293,6 @@ func (s *service) UpdateStatus(ctx context.Context, id string, req UpdateAccount
 
 	// Update in database
 	if err := s.repo.Update(ctx, account); err != nil {
-		log.Printf("UpdateStatus: failed to update account: %v", err)
 		return nil, err
 	}
 
@@ -326,7 +311,9 @@ func (s *service) UpdateChainStatus(ctx context.Context, id string, chainStatus 
 		if errors.Is(err, repository.ErrAccountNotFound) {
 			return ErrAccountNotFound
 		}
-		log.Printf("UpdateChainStatus: failed to update account %s: %v", id, err)
+		if errors.Is(err, repository.ErrAccountChainConflict) {
+			return ErrChainStatusConflict
+		}
 		return err
 	}
 	return nil
@@ -340,7 +327,6 @@ func (s *service) Delete(ctx context.Context, id string) error {
 		if errors.Is(err, repository.ErrAccountNotFound) {
 			return ErrAccountNotFound
 		}
-		log.Printf("Delete: failed to get account: %v", err)
 		return err
 	}
 
@@ -351,7 +337,6 @@ func (s *service) Delete(ctx context.Context, id string) error {
 
 	// Delete account
 	if err := s.repo.Delete(ctx, id); err != nil {
-		log.Printf("Delete: failed to delete account: %v", err)
 		return err
 	}
 
@@ -365,7 +350,6 @@ func (s *service) Restore(ctx context.Context, id string) error {
 		if errors.Is(err, repository.ErrAccountNotFound) {
 			return ErrAccountNotFound
 		}
-		log.Printf("Restore: failed to restore account: %v", err)
 		return err
 	}
 

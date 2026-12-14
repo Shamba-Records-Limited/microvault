@@ -24,6 +24,7 @@ var (
 	ErrInvalidTransactionAmount  = errors.New("invalid transaction amount")
 	ErrFailedToValidateTrustline = errors.New("failed to validate trustline")
 	ErrMissingTrustline          = errors.New("destination account does not have required trustline")
+	ErrInvalidMemo               = errors.New("invalid transaction memo")
 
 	// Transaction status errors
 	ErrTransactionRejected = errors.New("transaction rejected by stellar-core")
@@ -39,6 +40,7 @@ var (
 	ErrTransactionFailedOnLedger     = errors.New("transaction failed on ledger")
 	ErrUnknownTransactionStatus      = errors.New("unknown transaction status")
 	ErrTransactionTimeout            = errors.New("timeout waiting for transaction")
+	ErrSubmissionUnconfirmed         = errors.New("transaction submission unconfirmed")
 	ErrFailedToGetTransactionDetails = errors.New("failed to get transaction details")
 
 	// Soroban-specific service errors
@@ -117,7 +119,7 @@ func MapContractError(code uint32) *ContractError {
 	case 10:
 		return &ContractError{code, "InsufficientLiquidity", "Insufficient liquidity for withdrawal", "microvault"}
 	case 11:
-		return &ContractError{code, "RepayExceedsDebt", "Repay amount exceeds debt", "microvault"}
+		return &ContractError{code, "RepayExceedsDebt", "There is no outstanding debt to repay", "microvault"}
 	case 12:
 		return &ContractError{code, "SharesLocked", "Shares are locked and cannot be withdrawn", "microvault"}
 	case 13:
@@ -126,6 +128,20 @@ func MapContractError(code uint32) *ContractError {
 		return &ContractError{code, "AddressNotAllowed", "Address is not on the compliance allowlist", "microvault"}
 	case 15:
 		return &ContractError{code, "ComplianceRoleNotSet", "Compliance role has not been configured", "microvault"}
+	case 16:
+		return &ContractError{code, "ExitWindowClosed", "Depositor's exit window has closed; shares are frozen", "microvault"}
+	case 17:
+		return &ContractError{code, "InvalidExitDeadline", "Exit deadline must be later than the current one", "microvault"}
+	case 18:
+		return &ContractError{code, "GuardianNotSet", "Guardian has not been configured", "microvault"}
+	case 19:
+		return &ContractError{code, "QueueNotEmpty", "Liquidity is reserved for queued redemptions; this exit or borrow cannot be covered", "microvault"}
+	case 20:
+		return &ContractError{code, "QueueRequestTooSmall", "Queued shares are worth less than the minimum request", "microvault"}
+	case 21:
+		return &ContractError{code, "QueueEntryNotFound", "No open redemption request has that id", "microvault"}
+	case 22:
+		return &ContractError{code, "MathOverflow", "Interest accrual overflowed", "microvault"}
 
 	// FungibleTokenError (100-114)
 	case 100:
@@ -182,6 +198,10 @@ func MapContractError(code uint32) *ContractError {
 		return &ContractError{code, "VaultMaxDecimalsOffsetExceeded", "Maximum decimals offset exceeded", "Vault"}
 	case 410:
 		return &ContractError{code, "MathOverflow", "Mathematical overflow in vault operation", "Vault"}
+	case 411:
+		return &ContractError{code, "VaultZeroShares", "Deposit would mint zero shares", "Vault"}
+	case 412:
+		return &ContractError{code, "VaultZeroAssets", "Redeem would pay zero assets", "Vault"}
 
 	// PausableError (1000-1001)
 	case 1000:

@@ -24,10 +24,14 @@ const (
 	AddressStatusExpired      CounterpartyAddressStatus = "expired"
 )
 
+// AddressDecisionStatuses are the statuses an operator may approve or reject
+// an address from: the ones the screening queue shows.
+var AddressDecisionStatuses = []CounterpartyAddressStatus{AddressStatusPending, AddressStatusReview, AddressStatusExpired}
+
 // CounterpartyAddressOnchainState tracks whether the vault contract's
 // on-chain allowlist actually reflects this row — a database write and a
 // contract write are two systems, and one can fail after the other
-// succeeds. See the source design doc §12.
+// succeeds.
 type CounterpartyAddressOnchainState string
 
 const (
@@ -35,6 +39,7 @@ const (
 	OnchainStatePending  CounterpartyAddressOnchainState = "pending"
 	OnchainStateApproved CounterpartyAddressOnchainState = "approved"
 	OnchainStateRevoked  CounterpartyAddressOnchainState = "revoked"
+	OnchainStateFrozen   CounterpartyAddressOnchainState = "frozen"
 )
 
 // CounterpartyAddress is a wallet address a counterparty has submitted for
@@ -60,6 +65,11 @@ type CounterpartyAddress struct {
 	RevokedBy      *string    `json:"revoked_by,omitempty" gorm:"column:revoked_by"`
 	RevokedAt      *time.Time `json:"revoked_at,omitempty" gorm:"column:revoked_at"`
 	OverrideReason *string    `json:"override_reason,omitempty" gorm:"column:override_reason"`
+
+	FrozenBy         *string    `json:"frozen_by,omitempty" gorm:"column:frozen_by"`
+	FrozenAt         *time.Time `json:"frozen_at,omitempty" gorm:"column:frozen_at"`
+	ExitDeadline     *time.Time `json:"exit_deadline,omitempty" gorm:"column:exit_deadline"`
+	ExitWarningLevel int        `json:"exit_warning_level" gorm:"column:exit_warning_level;not null;default:0"`
 
 	Counterparty *Counterparty `json:"counterparty,omitempty" gorm:"foreignKey:CounterpartyID"`
 	// LatestScreening is a belongs-to on last_screening_id — an ordinary FK,

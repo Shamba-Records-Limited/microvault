@@ -3,10 +3,11 @@ package repository
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
 	"github.com/Shamba-Records-Limited/microvault/pkg/models"
@@ -20,6 +21,8 @@ var (
 	ErrFailedToGetAccountsByUser = errors.New("failed to get accounts by user")
 	ErrFailedToGetNextIndex      = errors.New("failed to get next account index")
 	ErrFailedToUpdateAccount     = errors.New("failed to update account")
+	ErrAccountChainConflict      = errors.New("account chain status is conflict")
+	ErrAccountNotConflict        = errors.New("account chain status is not conflict")
 	ErrFailedToDeleteAccount     = errors.New("failed to delete account")
 	ErrFailedToRestoreAccount    = errors.New("failed to restore account")
 )
@@ -42,6 +45,9 @@ type AccountRepository interface {
 	// MaxAccountIndex is the highest derivation index ever recorded, counting
 	// soft-deleted rows. Returns -1 when the table holds none.
 	MaxAccountIndex(ctx context.Context) (int64, error)
+	// GetDueChainHeals returns accounts the chain reconciler should heal,
+	// least recently checked first. See ChainHealDue.
+	GetDueChainHeals(ctx context.Context, due ChainHealDue, limit int) ([]*models.Account, error)
 	// EnsureAccountIndexIntegrity floors the sequence above both the recorded
 	// high-water mark and the operator-supplied base, returning the index the
 	// next allocation will hand out.
@@ -50,6 +56,13 @@ type AccountRepository interface {
 	// Update operations
 	Update(ctx context.Context, account *models.Account) error
 	UpdateChainStatus(ctx context.Context, id string, chainStatus string) error
+	// RecordChainCheck stores the reconciler's attempt count and check time.
+	RecordChainCheck(ctx context.Context, id string, attempts int, checkedAt time.Time) error
+	// ReissueConflict moves a conflict account to a fresh index from
+	// account_index_seq and the address derive returns for it, resetting the
+	// row to pending with no attempts. Only a conflict row is moved; anything
+	// else returns ErrAccountNotConflict. The old index stays spent.
+	ReissueConflict(ctx context.Context, id string, derive func(index int) (string, error)) (*models.Account, error)
 	Restore(ctx context.Context, id string) error
 
 	// Delete operations
@@ -75,7 +88,7 @@ func NewAccountRepository(db *gorm.DB) (AccountRepository, error) {
 func (r *accountRepository) Create(ctx context.Context, account *models.Account) error {
 	result := r.db.WithContext(ctx).Create(account)
 	if result.Error != nil {
-		log.Printf("Create: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "Create: database error", slog.Any("error", result.Error))
 		return ErrFailedToCreateAccount
 	}
 	return nil
@@ -85,7 +98,7 @@ func (r *accountRepository) Create(ctx context.Context, account *models.Account)
 func (r *accountRepository) CreateWithTx(ctx context.Context, tx *gorm.DB, account *models.Account) error {
 	result := tx.Create(account)
 	if result.Error != nil {
-		log.Printf("CreateWithTx: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "CreateWithTx: database error", slog.Any("error", result.Error))
 		return ErrFailedToCreateAccount
 	}
 	return nil
@@ -103,7 +116,7 @@ func (r *accountRepository) GetByID(ctx context.Context, id string) (*models.Acc
 		return nil, ErrAccountNotFound
 	}
 	if result.Error != nil {
-		log.Printf("GetByID: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "GetByID: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetAccount
 	}
 	return &account, nil
@@ -119,7 +132,7 @@ func (r *accountRepository) GetByUserID(ctx context.Context, userID string) (*mo
 		return nil, ErrAccountNotFound
 	}
 	if result.Error != nil {
-		log.Printf("GetByUserID: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "GetByUserID: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetAccount
 	}
 	return &account, nil
@@ -135,7 +148,7 @@ func (r *accountRepository) GetByPublicKey(ctx context.Context, publicKey string
 		return nil, ErrAccountNotFound
 	}
 	if result.Error != nil {
-		log.Printf("GetByPublicKey: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "GetByPublicKey: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetAccount
 	}
 	return &account, nil
@@ -148,7 +161,7 @@ func (r *accountRepository) GetByStatus(ctx context.Context, status string) (*mo
 		Where("status = ? AND deleted_at IS NULL", status).
 		First(&account)
 	if result.Error != nil {
-		log.Printf("GetByStatus: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "GetByStatus: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetAccount
 	}
 	return &account, nil
@@ -162,7 +175,7 @@ func (r *accountRepository) GetByStatus(ctx context.Context, status string) (*mo
 func (r *accountRepository) GetNextAccountIndex(ctx context.Context, userID string) (int, error) {
 	var idx int64
 	if err := r.db.WithContext(ctx).Raw("SELECT nextval('account_index_seq')").Scan(&idx).Error; err != nil {
-		log.Printf("GetNextAccountIndex: database error: %v", err)
+		slog.ErrorContext(ctx, "GetNextAccountIndex: database error", slog.Any("error", err))
 		return 0, ErrFailedToGetNextIndex
 	}
 	return int(idx), nil
@@ -174,7 +187,7 @@ func (r *accountRepository) GetNextAccountIndex(ctx context.Context, userID stri
 func (r *accountRepository) GetNextAccountIndexWithTx(ctx context.Context, tx *gorm.DB) (int, error) {
 	var idx int64
 	if err := tx.WithContext(ctx).Raw("SELECT nextval('account_index_seq')").Scan(&idx).Error; err != nil {
-		log.Printf("GetNextAccountIndexWithTx: database error: %v", err)
+		slog.ErrorContext(ctx, "GetNextAccountIndexWithTx: database error", slog.Any("error", err))
 		return 0, ErrFailedToGetNextIndex
 	}
 	return int(idx), nil
@@ -201,7 +214,7 @@ func (r *accountRepository) EnsureAccountIndexFloor(ctx context.Context, floor i
 		ELSE setval('account_index_seq', GREATEST((SELECT last_value FROM account_index_seq), ? - 1), true)
 	END`
 	if err := r.db.WithContext(ctx).Exec(sql, floor, floor).Error; err != nil {
-		log.Printf("EnsureAccountIndexFloor: database error: %v", err)
+		slog.ErrorContext(ctx, "EnsureAccountIndexFloor: database error", slog.Any("error", err))
 		return ErrFailedToGetNextIndex
 	}
 	return nil
@@ -218,7 +231,7 @@ func (r *accountRepository) MaxAccountIndex(ctx context.Context) (int64, error) 
 		Model(&models.Account{}).
 		Select("MAX(account_index)").
 		Scan(&highest).Error; err != nil {
-		log.Printf("MaxAccountIndex: database error: %v", err)
+		slog.ErrorContext(ctx, "MaxAccountIndex: database error", slog.Any("error", err))
 		return 0, ErrFailedToGetNextIndex
 	}
 	if highest == nil {
@@ -261,7 +274,7 @@ func (r *accountRepository) peekAccountIndex(ctx context.Context) (int64, error)
 	sql := `SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END
 		FROM account_index_seq`
 	if err := r.db.WithContext(ctx).Raw(sql).Scan(&next).Error; err != nil {
-		log.Printf("peekAccountIndex: database error: %v", err)
+		slog.ErrorContext(ctx, "peekAccountIndex: database error", slog.Any("error", err))
 		return 0, ErrFailedToGetNextIndex
 	}
 	return next, nil
@@ -282,28 +295,149 @@ func (r *accountRepository) Update(ctx context.Context, account *models.Account)
 		return ErrAccountNotFound
 	}
 	if result.Error != nil {
-		log.Printf("Update: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "Update: database error", slog.Any("error", result.Error))
 		return ErrFailedToUpdateAccount
 	}
 	return nil
 }
 
-// UpdateChainStatus sets only the on-chain lifecycle state. Kept separate from
-// Update so a background reconciler can record what it observed on the network
-// without racing the row's other columns.
-func (r *accountRepository) UpdateChainStatus(ctx context.Context, id, chainStatus string) error {
+// ChainHealDue selects the chain reconciler's work. failed and unknown rows
+// are due once RetryAfter has passed since their last check, or RetryBackoff
+// once they have reached MaxAttempts. A pending row is only considered once
+// it is PendingAfter old, so the registration goroutine is not raced.
+// conflict and confirmed rows are never due.
+type ChainHealDue struct {
+	Now          time.Time
+	RetryAfter   time.Duration
+	RetryBackoff time.Duration
+	PendingAfter time.Duration
+	MaxAttempts  int
+}
+
+// GetDueChainHeals implements AccountRepository.
+func (r *accountRepository) GetDueChainHeals(ctx context.Context, due ChainHealDue, limit int) ([]*models.Account, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	retryCutoff := due.Now.Add(-due.RetryAfter)
+	backoffCutoff := due.Now.Add(-due.RetryBackoff)
+	var accounts []*models.Account
+	result := r.db.WithContext(ctx).
+		Where("deleted_at IS NULL").
+		Where(r.db.
+			Where("chain_status IN ?", []string{models.ChainStatusFailed, models.ChainStatusUnknown}).
+			Or("chain_status = ? AND created_at <= ?", models.ChainStatusPending, due.Now.Add(-due.PendingAfter))).
+		Where(r.db.
+			Where("chain_checked_at IS NULL").
+			Or("chain_attempts < ? AND chain_checked_at <= ?", due.MaxAttempts, retryCutoff).
+			Or("chain_attempts >= ? AND chain_checked_at <= ?", due.MaxAttempts, backoffCutoff)).
+		Order("chain_checked_at ASC NULLS FIRST").
+		Limit(limit).
+		Find(&accounts)
+	if result.Error != nil {
+		slog.ErrorContext(ctx, "GetDueChainHeals: database error", slog.Any("error", result.Error))
+		return nil, ErrFailedToGetAccount
+	}
+	return accounts, nil
+}
+
+// RecordChainCheck implements AccountRepository.
+func (r *accountRepository) RecordChainCheck(ctx context.Context, id string, attempts int, checkedAt time.Time) error {
 	result := r.db.WithContext(ctx).
 		Model(&models.Account{}).
 		Where("id = ? AND deleted_at IS NULL", id).
 		Updates(map[string]interface{}{
-			"chain_status": chainStatus,
-			"updated_at":   time.Now(),
+			"chain_attempts":   attempts,
+			"chain_checked_at": checkedAt,
+			"updated_at":       time.Now(),
 		})
 	if result.Error != nil {
-		log.Printf("UpdateChainStatus: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "RecordChainCheck: database error", slog.Any("error", result.Error))
 		return ErrFailedToUpdateAccount
 	}
 	if result.RowsAffected == 0 {
+		return ErrAccountNotFound
+	}
+	return nil
+}
+
+// ReissueConflict implements AccountRepository. The row is locked for the
+// whole move, and nextval is consumed even if the move rolls back, so a
+// failed re-issue burns its index rather than handing it out twice.
+func (r *accountRepository) ReissueConflict(ctx context.Context, id string, derive func(index int) (string, error)) (*models.Account, error) {
+	var out models.Account
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var acct models.Account
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND deleted_at IS NULL", id).
+			Take(&acct).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAccountNotFound
+			}
+			return err
+		}
+		if acct.ChainStatus != models.ChainStatusConflict {
+			return ErrAccountNotConflict
+		}
+
+		index, err := r.GetNextAccountIndexWithTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		address, err := derive(index)
+		if err != nil {
+			return err
+		}
+
+		if err := tx.Model(&models.Account{}).
+			Where("id = ?", id).
+			Updates(map[string]interface{}{
+				"account_index":    index,
+				"public_key":       address,
+				"chain_status":     models.ChainStatusPending,
+				"chain_attempts":   0,
+				"chain_checked_at": nil,
+				"updated_at":       time.Now(),
+			}).Error; err != nil {
+			return err
+		}
+		return tx.Where("id = ?", id).Take(&out).Error
+	})
+	if err != nil {
+		if !errors.Is(err, ErrAccountNotFound) && !errors.Is(err, ErrAccountNotConflict) {
+			slog.ErrorContext(ctx, "ReissueConflict: database error", slog.Any("error", err))
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateChainStatus sets only the on-chain lifecycle state. Kept separate from
+// Update so a background reconciler can record what it observed on the network
+// without racing the row's other columns. A conflict row is never moved out of
+// conflict; the write is refused with ErrAccountChainConflict.
+func (r *accountRepository) UpdateChainStatus(ctx context.Context, id, chainStatus string) error {
+	query := r.db.WithContext(ctx).
+		Model(&models.Account{}).
+		Where("id = ? AND deleted_at IS NULL", id)
+	if chainStatus != models.ChainStatusConflict {
+		query = query.Where("chain_status <> ?", models.ChainStatusConflict)
+	}
+	result := query.Updates(map[string]interface{}{
+		"chain_status": chainStatus,
+		"updated_at":   time.Now(),
+	})
+	if result.Error != nil {
+		slog.ErrorContext(ctx, "UpdateChainStatus: database error", slog.Any("error", result.Error))
+		return ErrFailedToUpdateAccount
+	}
+	if result.RowsAffected == 0 {
+		var conflicts int64
+		if err := r.db.WithContext(ctx).Model(&models.Account{}).
+			Where("id = ? AND deleted_at IS NULL AND chain_status = ?", id, models.ChainStatusConflict).
+			Count(&conflicts).Error; err == nil && conflicts > 0 {
+			return ErrAccountChainConflict
+		}
 		return ErrAccountNotFound
 	}
 	return nil
@@ -320,7 +454,7 @@ func (r *accountRepository) Restore(ctx context.Context, id string) error {
 		return ErrAccountNotFound
 	}
 	if result.Error != nil {
-		log.Printf("Restore: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "Restore: database error", slog.Any("error", result.Error))
 		return ErrFailedToRestoreAccount
 	}
 	return nil
@@ -338,7 +472,7 @@ func (r *accountRepository) Delete(ctx context.Context, id string) error {
 		return ErrAccountNotFound
 	}
 	if result.Error != nil {
-		log.Printf("Delete: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "Delete: database error", slog.Any("error", result.Error))
 		return ErrFailedToDeleteAccount
 	}
 	return nil

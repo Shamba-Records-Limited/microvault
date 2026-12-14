@@ -51,6 +51,26 @@ definitions:
       message:
         type: string
     type: object
+  github_com_Shamba-Records-Limited_microvault_pkg_payment_airtel.Callback:
+    properties:
+      hash:
+        description: |-
+          Hash is present when callback authentication is enabled in Application
+          Settings. Empty means either that it is disabled or that someone who is
+          not Airtel posted this.
+        type: string
+      transaction:
+        properties:
+          airtel_money_id:
+            type: string
+          id:
+            type: string
+          message:
+            type: string
+          status_code:
+            type: string
+        type: object
+    type: object
   github_com_Shamba-Records-Limited_microvault_pkg_payment_mpesa.C2BNotificationWire:
     properties:
       BillRefNumber:
@@ -338,6 +358,11 @@ definitions:
         description: LnInvoice is the Lightning invoice, present only for Lightning
           settlements.
         type: string
+      refundAddress:
+        description: |-
+          RefundAddress is where YellowCard returns the crypto of a failed direct
+          settlement. Without it YellowCard refunds nothing automatically.
+        type: string
       walletAddress:
         description: WalletAddress is the crypto address funds were sent to or received
           from.
@@ -359,10 +384,11 @@ definitions:
         example: PAYMENT.COMPLETE
         type: string
       executedAt:
-        description: ExecutedAt is the Unix timestamp (seconds) at which this event
-          occurred.
-        example: 1735689600
-        type: integer
+        description: |-
+          ExecutedAt is when the event occurred. YellowCard documents an ISO 8601
+          string; Unix seconds are accepted too.
+        example: "2026-02-20T14:25:30.459Z"
+        type: string
       id:
         description: PaymentID is YellowCard's own identifier for the payment.
         example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
@@ -477,6 +503,46 @@ paths:
       summary: Verify Challenge
       tags:
       - Authentication
+  /api/v1/callbacks/airtel/{slug}/collection:
+    post:
+      consumes:
+      - application/json
+      description: Record an Airtel Money collection notification as an observation
+        for the poller to confirm
+      parameters:
+      - description: Callback slug
+        in: path
+        name: slug
+        required: true
+        type: string
+      - description: Collection status notification
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/github_com_Shamba-Records-Limited_microvault_pkg_payment_airtel.Callback'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Recorded
+          schema:
+            type: string
+        "400":
+          description: Undecodable callback
+          schema:
+            $ref: '#/definitions/fiber.Error'
+        "403":
+          description: Source not permitted, or the hash did not verify
+          schema:
+            $ref: '#/definitions/fiber.Error'
+        "500":
+          description: Failed to record the observation
+          schema:
+            $ref: '#/definitions/fiber.Error'
+      summary: Record an Airtel collection callback
+      tags:
+      - Airtel
   /api/v1/callbacks/daraja/{slug}/{kind}/result:
     post:
       consumes:
@@ -769,8 +835,19 @@ paths:
     post:
       consumes:
       - application/x-www-form-urlencoded
-      description: Handle incoming SMS delivery report callbacks from Africa's Talking
+      description: Handle incoming SMS delivery report callbacks (form-encoded from
+        Africa's Talking, JSON from Mobile Sasa)
       parameters:
+      - description: SMS provider name (e.g. africastalking)
+        in: path
+        name: provider
+        required: true
+        type: string
+      - description: Shared callback token
+        in: query
+        name: token
+        required: true
+        type: string
       - description: AT message ID
         in: formData
         name: id
@@ -804,6 +881,10 @@ paths:
           description: Invalid callback payload
           schema:
             $ref: '#/definitions/fiber.Error'
+        "401":
+          description: Unauthorized
+          schema:
+            type: string
       summary: Process SMS Delivery Report
       tags:
       - Mobile
@@ -814,9 +895,14 @@ paths:
       description: Handle USSD callback requests from the USSD gateway. The provider
         is specified in the URL path.
       parameters:
-      - description: USSD provider name (e.g. africastalking)
+      - description: USSD provider name (africastalking or mobilesasa)
         in: path
         name: provider
+        required: true
+        type: string
+      - description: Shared callback token
+        in: query
+        name: token
         required: true
         type: string
       - description: Session ID
@@ -849,6 +935,10 @@ paths:
           description: USSD response (CON/END)
           schema:
             type: string
+        "401":
+          description: END Unauthorized
+          schema:
+            type: string
         "500":
           description: END An error occurred. Please try again.
           schema:
@@ -856,6 +946,151 @@ paths:
       summary: USSD Callback Handler
       tags:
       - Mobile
+  /api/v1/webhooks/chipper:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Delivery id
+        in: header
+        name: webhook-id
+        required: true
+        type: string
+      - description: Unix timestamp
+        in: header
+        name: webhook-timestamp
+        required: true
+        type: string
+      - description: v1 HMAC-SHA256 signature
+        in: header
+        name: webhook-signature
+        required: true
+        type: string
+      produces:
+      - text/plain
+      responses:
+        "200":
+          description: ok
+          schema:
+            type: string
+        "400":
+          description: Invalid webhook payload
+          schema:
+            $ref: '#/definitions/fiber.Error'
+        "401":
+          description: Signature verification failed
+          schema:
+            $ref: '#/definitions/fiber.Error'
+        "503":
+          description: Webhook verification not configured
+          schema:
+            $ref: '#/definitions/fiber.Error'
+      summary: Process Chipper Webhook
+      tags:
+      - Webhooks
+  /api/v1/webhooks/didit:
+    post:
+      consumes:
+      - application/json
+      description: Receive Didit verification status and data webhooks
+      parameters:
+      - description: HMAC-SHA256 over the canonical JSON body
+        in: header
+        name: X-Signature-V2
+        required: true
+        type: string
+      - description: Unix seconds when Didit sent the webhook
+        in: header
+        name: X-Timestamp
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: ok
+          schema:
+            type: string
+        "401":
+          description: Signature verification failed
+          schema:
+            $ref: '#/definitions/fiber.Error'
+        "500":
+          description: Failed to record the webhook
+          schema:
+            $ref: '#/definitions/fiber.Error'
+        "503":
+          description: Didit webhooks are not configured
+          schema:
+            $ref: '#/definitions/fiber.Error'
+      summary: Process Didit Webhook
+      tags:
+      - Webhooks
+  /api/v1/webhooks/fonbnk:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Webhook signature
+        in: header
+        name: x-signature
+        required: true
+        type: string
+      produces:
+      - text/plain
+      responses:
+        "200":
+          description: ok
+          schema:
+            type: string
+        "401":
+          description: Signature verification failed
+          schema:
+            $ref: '#/definitions/fiber.Error'
+        "503":
+          description: Webhook verification not configured
+          schema:
+            $ref: '#/definitions/fiber.Error'
+      summary: Process Fonbnk Webhook
+      tags:
+      - Webhooks
+  /api/v1/webhooks/merkle:
+    post:
+      consumes:
+      - application/json
+      description: Receive Merkle Science Compass risk and alert notifications
+      parameters:
+      - description: Webhook secret configured in Compass
+        in: header
+        name: X-WEBHOOK-KEY
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: ok
+          schema:
+            type: string
+        "400":
+          description: Body is not JSON
+          schema:
+            $ref: '#/definitions/fiber.Error'
+        "401":
+          description: Webhook key mismatch
+          schema:
+            $ref: '#/definitions/fiber.Error'
+        "500":
+          description: Failed to record the webhook
+          schema:
+            $ref: '#/definitions/fiber.Error'
+        "503":
+          description: Merkle Science webhooks are not configured
+          schema:
+            $ref: '#/definitions/fiber.Error'
+      summary: Process Merkle Science Webhook
+      tags:
+      - Webhooks
   /api/v1/webhooks/yellowcard:
     post:
       consumes:

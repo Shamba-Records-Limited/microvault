@@ -2,6 +2,7 @@ package stellar
 
 import (
 	"context"
+	"time"
 
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
 
@@ -26,6 +27,8 @@ type (
 	RepayResponse                       = types.RepayResponse
 	BumpYieldRequest                    = types.BumpYieldRequest
 	BumpYieldResponse                   = types.BumpYieldResponse
+	ProcessQueueResponse                = types.ProcessQueueResponse
+	I128                                = types.I128
 	VaultStatus                         = types.VaultStatus
 	ContractError                       = types.ContractError
 )
@@ -52,6 +55,7 @@ var (
 	ErrTransactionFailedOnLedger     = types.ErrTransactionFailedOnLedger
 	ErrUnknownTransactionStatus      = types.ErrUnknownTransactionStatus
 	ErrTransactionTimeout            = types.ErrTransactionTimeout
+	ErrSubmissionUnconfirmed         = types.ErrSubmissionUnconfirmed
 	ErrFailedToGetTransactionDetails = types.ErrFailedToGetTransactionDetails
 	ErrInvalidContractID             = types.ErrInvalidContractID
 	ErrNoSimulationResult            = types.ErrNoSimulationResult
@@ -61,8 +65,13 @@ var (
 	ErrInsufficientBalance           = types.ErrInsufficientBalance
 )
 
-// Re-export function
-var MapContractError = types.MapContractError
+// Re-export functions
+var (
+	MapContractError = types.MapContractError
+	NewI128          = types.NewI128
+	ParseI128        = types.ParseI128
+	DebtAtIndex      = types.DebtAtIndex
+)
 
 // Service composes both classic and soroban services
 type Service interface {
@@ -113,6 +122,10 @@ func (s *service) GetAvailableLiquidity(ctx context.Context) (int64, error) {
 	return s.sorobanService.GetAvailableLiquidity(ctx)
 }
 
+func (s *service) GetFreeLiquidity(ctx context.Context) (int64, error) {
+	return s.sorobanService.GetFreeLiquidity(ctx)
+}
+
 func (s *service) GetTotalManagedAssets(ctx context.Context) (int64, error) {
 	return s.sorobanService.GetTotalManagedAssets(ctx)
 }
@@ -125,8 +138,24 @@ func (s *service) GetBorrowAPR(ctx context.Context) (int64, error) {
 	return s.sorobanService.GetBorrowAPR(ctx)
 }
 
-func (s *service) GetBorrowIndex(ctx context.Context) (int64, error) {
+func (s *service) GetBorrowIndex(ctx context.Context) (I128, error) {
 	return s.sorobanService.GetBorrowIndex(ctx)
+}
+
+func (s *service) GetQueuedShares(ctx context.Context) (I128, error) {
+	return s.sorobanService.GetQueuedShares(ctx)
+}
+
+func (s *service) GetQueuedAssets(ctx context.Context) (int64, error) {
+	return s.sorobanService.GetQueuedAssets(ctx)
+}
+
+func (s *service) GetMinQueueAssets(ctx context.Context) (int64, error) {
+	return s.sorobanService.GetMinQueueAssets(ctx)
+}
+
+func (s *service) GetMaxBorrowRate(ctx context.Context) (*I128, error) {
+	return s.sorobanService.GetMaxBorrowRate(ctx)
 }
 
 func (s *service) IsUserLocked(ctx context.Context, userAddress string) (bool, error) {
@@ -143,6 +172,18 @@ func (s *service) ComplianceRole(ctx context.Context) (string, error) {
 
 func (s *service) AllowlistEnforced(ctx context.Context) (bool, error) {
 	return s.sorobanService.AllowlistEnforced(ctx)
+}
+
+func (s *service) ExitDeadline(ctx context.Context, address string) (*time.Time, error) {
+	return s.sorobanService.ExitDeadline(ctx, address)
+}
+
+func (s *service) IsFrozen(ctx context.Context, address string) (bool, error) {
+	return s.sorobanService.IsFrozen(ctx, address)
+}
+
+func (s *service) WithdrawGracePeriod(ctx context.Context) (time.Duration, error) {
+	return s.sorobanService.WithdrawGracePeriod(ctx)
 }
 
 func (s *service) GetLockPeriod(ctx context.Context) (uint64, error) {
@@ -178,6 +219,10 @@ func (s *service) AccrueInterest(ctx context.Context) error {
 	return s.sorobanService.AccrueInterest(ctx)
 }
 
+func (s *service) ProcessQueue(ctx context.Context, maxEntries uint32) (*ProcessQueueResponse, error) {
+	return s.sorobanService.ProcessQueue(ctx, maxEntries)
+}
+
 // Soroban admin method delegation
 func (s *service) PauseVault(ctx context.Context) error {
 	return s.sorobanService.PauseVault(ctx)
@@ -206,6 +251,14 @@ func (s *service) AllowDepositor(ctx context.Context, address string) error {
 
 func (s *service) DisallowDepositor(ctx context.Context, address string) error {
 	return s.sorobanService.DisallowDepositor(ctx, address)
+}
+
+func (s *service) FreezeDepositor(ctx context.Context, address string) error {
+	return s.sorobanService.FreezeDepositor(ctx, address)
+}
+
+func (s *service) ExtendExitDeadline(ctx context.Context, address string, deadline time.Time) error {
+	return s.sorobanService.ExtendExitDeadline(ctx, address, deadline)
 }
 
 // WithComplianceRole returns soroban.Service, not the composed

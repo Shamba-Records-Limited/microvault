@@ -17,7 +17,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/contracts"
+	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/moneygram"
+	"github.com/Shamba-Records-Limited/microvault/pkg/payment/offramp"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/stellaranchor"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/rpc"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/types"
@@ -144,6 +147,25 @@ type fakeRecorder struct {
 	refunds   []RefundRecord
 	refundErr error
 	mu        sync.Mutex
+
+	// fetcher, when set, sees each recorded refund wait on its next fetch, as
+	// the loan row would.
+	fetcher *fakeFetcher
+	waits   []int
+}
+
+func (r *fakeRecorder) RecordRefundWait(_ context.Context, loanID string, polls int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.waits = append(r.waits, polls)
+	if r.fetcher != nil {
+		for i := range r.fetcher.loans {
+			if r.fetcher.loans[i].LoanID == loanID {
+				r.fetcher.loans[i].RefundWaitPolls = polls
+			}
+		}
+	}
+	return nil
 }
 
 func (r *fakeRecorder) RecordSendAttempt(_ context.Context, _ string) error {
@@ -170,7 +192,7 @@ func (r *fakeRecorder) RecordTransactionUpdate(_ context.Context, _ string, tx *
 	return nil
 }
 
-func (r *fakeRecorder) RecordSendUSDC(_ context.Context, _ string, h string) error {
+func (r *fakeRecorder) RecordSendUSDC(_ context.Context, _, h string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sendHash = h
@@ -204,49 +226,53 @@ type amountRepay struct {
 	stroops int64
 }
 
-func (d *fakeDisbursement) UpdateDisbursementStatus(seqID, status string) error {
+func (d *fakeDisbursement) UpdateDisbursementStatus(_ context.Context, seqID, status string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.statuses = append(d.statuses, seqID+"="+status)
 	return nil
 }
 
-func (d *fakeDisbursement) NotifyDisbursementComplete(seqID string) error {
+func (d *fakeDisbursement) NotifyDisbursementComplete(_ context.Context, seqID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.completedNotified = append(d.completedNotified, seqID)
 	return nil
 }
 
-func (d *fakeDisbursement) NotifyDisbursementFailed(seqID string) error {
+func (d *fakeDisbursement) NotifyDisbursementFailed(_ context.Context, seqID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.failedNotified = append(d.failedNotified, seqID)
 	return nil
 }
 
-func (d *fakeDisbursement) NotifyCashPickupReady(seqID string) error {
+func (d *fakeDisbursement) NotifyCashPickupReady(_ context.Context, seqID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.pickupReady = append(d.pickupReady, seqID)
 	return nil
 }
 
-func (d *fakeDisbursement) RepayVault(seqID string) error {
+func (d *fakeDisbursement) RepayVault(_ context.Context, seqID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.repays = append(d.repays, seqID)
 	return nil
 }
 
-func (d *fakeDisbursement) NotifyRefundReceived(seqID string) error {
+func (d *fakeDisbursement) NotifyRefundReceived(_ context.Context, seqID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.refundNotified = append(d.refundNotified, seqID)
 	return nil
 }
 
-func (d *fakeDisbursement) RepayVaultAmount(seqID string, stroops int64) error {
+func (d *fakeDisbursement) LoanRefs(context.Context, string) (string, string, error) {
+	return "", "", nil
+}
+
+func (d *fakeDisbursement) RepayVaultAmount(_ context.Context, seqID string, stroops int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.repayAmountErr != nil {
@@ -300,11 +326,12 @@ type fakeTreasury struct {
 }
 
 type sendCall struct {
-	dest, memo string
-	stroops    int64
+	dest    string
+	memo    offramp.Memo
+	stroops int64
 }
 
-func (t *fakeTreasury) SendUSDC(_ context.Context, dest, memo string, stroops int64) (string, error) {
+func (t *fakeTreasury) SendUSDC(_ context.Context, dest string, memo offramp.Memo, stroops int64) (string, error) {
 	t.calls = append(t.calls, sendCall{dest, memo, stroops})
 	if t.err != nil {
 		return "", t.err
@@ -321,7 +348,7 @@ type fakeAlerts struct {
 	bodies []string
 }
 
-func (a *fakeAlerts) AlertOps(subject, body string) error {
+func (a *fakeAlerts) AlertOps(_ context.Context, subject, body string) error {
 	a.calls = append(a.calls, subject)
 	a.bodies = append(a.bodies, body)
 	return nil
@@ -349,7 +376,7 @@ func newTestPoller(t *testing.T) (*Poller, *mgFakeServer, *fakeFetcher, *fakeRec
 	require.NoError(t, err)
 
 	fetcher := &fakeFetcher{}
-	recorder := &fakeRecorder{}
+	recorder := &fakeRecorder{fetcher: fetcher}
 	disb := &fakeDisbursement{}
 	treas := &fakeTreasury{hash: "stellar-tx-hash"}
 	alerts := &fakeAlerts{}
@@ -374,7 +401,7 @@ func TestPoller_PendingUserTransferStart_SendsUSDC(t *testing.T) {
 	p, srv, fetcher, recorder, disb, treas, _ := newTestPoller(t)
 	srv.setTransactionJSON(`{"transaction":{
 		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
-		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242"
+		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id"
 	}}`)
 
 	fetcher.loans = []LoanRecord{{
@@ -388,18 +415,79 @@ func TestPoller_PendingUserTransferStart_SendsUSDC(t *testing.T) {
 
 	require.Len(t, treas.calls, 1)
 	assert.Equal(t, "GANCHOR", treas.calls[0].dest)
-	assert.Equal(t, "4242", treas.calls[0].memo)
+	assert.Equal(t, offramp.Memo{Value: "4242", Type: offramp.MemoTypeID}, treas.calls[0].memo)
 	assert.Equal(t, int64(500_000_000), treas.calls[0].stroops)
 	assert.Equal(t, "stellar-tx-hash", recorder.sendHash)
 	// No state transition yet — MG hasn't observed the payment.
 	assert.Empty(t, disb.statuses)
 }
 
+func TestPoller_PendingUserTransferStart_UnsendableMemo_RefusesBeforeClaim(t *testing.T) {
+	cases := map[string]string{
+		"missing type":   `"withdraw_memo":"4242"`,
+		"unknown type":   `"withdraw_memo":"4242","withdraw_memo_type":"return"`,
+		"id not numeric": `"withdraw_memo":"MG-4242","withdraw_memo_type":"id"`,
+	}
+	for name, memo := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, srv, fetcher, recorder, _, treas, alerts := newTestPoller(t)
+			srv.setTransactionJSON(`{"transaction":{
+				"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
+				"withdraw_anchor_account":"GANCHOR",` + memo + `
+			}}`)
+			fetcher.loans = []LoanRecord{{
+				LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
+				PrincipalStroops: 500_000_000,
+			}}
+			p.poll(context.Background())
+
+			assert.Empty(t, treas.calls)
+			assert.Zero(t, recorder.claims, "a refused send must not consume the claim")
+			assert.Equal(t, []string{subjectPayoutBlocked}, alerts.calls)
+		})
+	}
+}
+
+func TestPoller_PendingUserTransferStart_ClaimFails_PagesPayoutBlocked(t *testing.T) {
+	p, srv, fetcher, recorder, _, treas, alerts := newTestPoller(t)
+	recorder.claimErr = errors.New("db down")
+	srv.setTransactionJSON(`{"transaction":{
+		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
+		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id"
+	}}`)
+	fetcher.loans = []LoanRecord{{
+		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
+		PrincipalStroops: 500_000_000,
+	}}
+	p.poll(context.Background())
+
+	assert.Empty(t, treas.calls)
+	require.Len(t, alerts.calls, 1)
+	assert.Equal(t, subjectPayoutBlocked, alerts.calls[0])
+	assert.Contains(t, alerts.bodies[0], "db down")
+}
+
+func TestPoller_PendingUserTransferStart_Sends_NoPayoutBlockedAlert(t *testing.T) {
+	p, srv, fetcher, _, _, treas, alerts := newTestPoller(t)
+	srv.setTransactionJSON(`{"transaction":{
+		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
+		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id"
+	}}`)
+	fetcher.loans = []LoanRecord{{
+		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
+		PrincipalStroops: 500_000_000,
+	}}
+	p.poll(context.Background())
+
+	require.Len(t, treas.calls, 1)
+	assert.NotContains(t, alerts.calls, subjectPayoutBlocked)
+}
+
 func TestPoller_PendingUserTransferStart_AlreadySent_Skips(t *testing.T) {
 	p, srv, fetcher, _, _, treas, _ := newTestPoller(t)
 	srv.setTransactionJSON(`{"transaction":{
 		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
-		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242",
+		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id",
 		"stellar_transaction_id":"already-sent"
 	}}`)
 
@@ -421,7 +509,7 @@ func TestPoller_PendingUserTransferStart_LocalSendMarker_PreventsDoubleSpend(t *
 	// Note: no stellar_transaction_id — MG has not echoed the payment yet.
 	srv.setTransactionJSON(`{"transaction":{
 		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
-		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242"
+		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id"
 	}}`)
 
 	rec := LoanRecord{
@@ -452,7 +540,7 @@ func TestPoller_PendingUserTransferStart_ClaimsBeforeSending(t *testing.T) {
 	p, srv, fetcher, recorder, _, treas, _ := newTestPoller(t)
 	srv.setTransactionJSON(`{"transaction":{
 		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
-		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242"
+		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id"
 	}}`)
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
@@ -473,7 +561,7 @@ func TestPoller_PendingUserTransferStart_ClaimFails_DoesNotSend(t *testing.T) {
 	recorder.claimErr = fmt.Errorf("db down")
 	srv.setTransactionJSON(`{"transaction":{
 		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
-		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242"
+		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id"
 	}}`)
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
@@ -492,7 +580,7 @@ func TestPoller_PendingUserTransferStart_OnLedgerFailure_ReleasesClaim(t *testin
 	treas.err = fmt.Errorf("treasury USDC transfer failed: %w", types.ErrTransactionFailedOnLedger)
 	srv.setTransactionJSON(`{"transaction":{
 		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
-		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242"
+		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id"
 	}}`)
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
@@ -513,7 +601,7 @@ func TestPoller_PendingUserTransferStart_UnknownOutcome_KeepsClaim(t *testing.T)
 	treas.err = fmt.Errorf("context deadline exceeded")
 	srv.setTransactionJSON(`{"transaction":{
 		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
-		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242"
+		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id"
 	}}`)
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
@@ -699,6 +787,30 @@ func TestPoller_Refunded_SettlesFullRefund(t *testing.T) {
 	assert.Empty(t, alerts.calls)
 }
 
+// Once MoneyGram publishes the refund, a stored wait count is cleared, so a
+// later refund on the loan starts from zero; a loan that never waited costs
+// no write.
+func TestPoller_Refunded_ClearsTheStoredWait(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stored int
+		want   []int
+	}{"after waiting": {2, []int{0}}, "never waited": {0, nil}} {
+		t.Run(name, func(t *testing.T) {
+			p, srv, fetcher, recorder, _, _, _ := newTestPoller(t)
+			srv.setTransactionJSON(refundedTxJSON("50.0000000", "0", "refund-hash"))
+			loan := refundPendingLoan(500000000)
+			loan.RefundWaitPolls = tc.stored
+			fetcher.loans = []LoanRecord{loan}
+			p.verifier = ledgerRefund(500000000)
+
+			p.poll(context.Background())
+
+			assert.Equal(t, tc.want, recorder.waits)
+			require.Len(t, recorder.refunds, 1)
+		})
+	}
+}
+
 // The anchor's own refund fee is money the treasury does not get back, so it
 // counts as a shortfall and pages ops like any other.
 func TestPoller_Refunded_AnchorFeeCountsAsShortfall(t *testing.T) {
@@ -851,6 +963,19 @@ func TestPoller_Refunded_RepayFails_StaysPendingForRetry(t *testing.T) {
 	assert.Contains(t, alerts.calls, "Vault repay failed after MoneyGram refund")
 }
 
+func TestPoller_Refunded_RepayDeferred_StaysPendingWithoutAlerting(t *testing.T) {
+	p, srv, fetcher, _, disb, _, alerts := newTestPoller(t)
+	srv.setTransactionJSON(refundedTxJSON("50.0000000", "0", "refund-hash"))
+	fetcher.loans = []LoanRecord{refundPendingLoan(500000000)}
+	p.verifier = ledgerRefund(500000000)
+	disb.repayAmountErr = fmt.Errorf("capped: %w", contracts.ErrVaultRepayDeferred)
+
+	p.poll(context.Background())
+
+	assert.Empty(t, disb.statuses, "must not reach refund_received until the reconciler repays")
+	assert.Empty(t, alerts.calls, "the reconciler owns a deferred repay; alerting every tick is noise")
+}
+
 func TestPoller_Refunded_RecordFails_WithholdsRepay(t *testing.T) {
 	p, srv, fetcher, recorder, disb, _, _ := newTestPoller(t)
 	srv.setTransactionJSON(refundedTxJSON("50.0000000", "0", "refund-hash"))
@@ -995,6 +1120,23 @@ func TestPoller_RejectsBadConfig(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestPoller_RejectsPollIntervalBeyondSendWindow(t *testing.T) {
+	p, _, _, _, _, _, _ := newTestPoller(t)
+	deps := func(interval time.Duration) PollerDeps {
+		cfg := DefaultConfig()
+		cfg.PollInterval = interval
+		return PollerDeps{
+			Client: p.client, Fetcher: p.fetcher, Recorder: p.recorder,
+			Disbursement: p.disbursement, Treasury: p.treasury, Config: cfg,
+		}
+	}
+
+	_, err := NewPoller(deps(maxWithdrawalPollInterval + time.Second))
+	require.Error(t, err)
+	_, err = NewPoller(deps(maxWithdrawalPollInterval))
+	require.NoError(t, err)
+}
+
 func TestPoller_StartShutsDownOnContextCancel(t *testing.T) {
 	p, _, _, _, _, _, _ := newTestPoller(t)
 
@@ -1060,6 +1202,30 @@ func TestPoller_Refunded_NoRefundsObject_AlertsOnceAtCeiling(t *testing.T) {
 	assert.Len(t, alerts.calls, 1, "the ceiling must not re-fire on every later tick")
 }
 
+// The count lives on the loan: a new poller, as after a restart or a change
+// of worker leader, carries on from it and still alerts at the ceiling.
+func TestPoller_Refunded_NoRefundsObject_CountSurvivesARestart(t *testing.T) {
+	p, srv, fetcher, recorder, _, _, alerts := newTestPoller(t)
+	srv.setTransactionJSON(mgRealRefundedPayload)
+	fetcher.loans = []LoanRecord{refundPendingLoan(78000000)}
+	p.cfg.RefundSettleMaxAttempts = 3
+
+	for range 2 {
+		p.poll(context.Background())
+	}
+	assert.Equal(t, []int{1, 2}, recorder.waits)
+	assert.Empty(t, alerts.calls)
+
+	restarted, restartedSrv, restartedFetcher, restartedRecorder, _, _, restartedAlerts := newTestPoller(t)
+	restarted.cfg.RefundSettleMaxAttempts = 3
+	restartedSrv.setTransactionJSON(mgRealRefundedPayload)
+	restartedFetcher.loans = []LoanRecord{fetcher.loans[0]}
+	restarted.poll(context.Background())
+
+	assert.Equal(t, []int{3}, restartedRecorder.waits, "carried on from the stored count")
+	require.Len(t, restartedAlerts.calls, 1, "the third poll overall reaches the ceiling")
+}
+
 // A ceiling of zero disables escalation rather than alerting on every tick.
 func TestPoller_Refunded_NoRefundsObject_CeilingDisabled(t *testing.T) {
 	p, srv, fetcher, _, _, _, alerts := newTestPoller(t)
@@ -1071,4 +1237,32 @@ func TestPoller_Refunded_NoRefundsObject_CeilingDisabled(t *testing.T) {
 		p.poll(context.Background())
 	}
 	assert.Empty(t, alerts.calls)
+}
+
+func (d *fakeDisbursement) RecordDisbursementCompletion(context.Context, string, contracts.CompletionFinancials) error {
+	return nil
+}
+func (d *fakeDisbursement) SetSettlementMethod(context.Context, string, string) error { return nil }
+func (d *fakeDisbursement) IsDirectSettlement(context.Context, string) (bool, error) {
+	return false, nil
+}
+
+type ctxCapturingDriver struct{ attrs []slog.Attr }
+
+func (d *ctxCapturingDriver) Drive(ctx context.Context, _ LoanRecord) { d.attrs = logging.Attrs(ctx) }
+
+// Alerts raised while driving a record must carry the loan, so OpenObserve
+// can group page alerts per loan and show the reference.
+func TestRunner_DriveAttachesLoanIDAndReference(t *testing.T) {
+	driver := &ctxCapturingDriver{}
+	r := NewRunner[LoanRecord](RunnerDeps[LoanRecord]{
+		Direction:     "test",
+		Driver:        driver,
+		LoanID:        func(rec LoanRecord) string { return rec.LoanID },
+		LoanReference: func(rec LoanRecord) string { return rec.LoanReference },
+	})
+
+	r.drive(context.Background(), LoanRecord{LoanID: "loan-1", LoanReference: "REF-1"})
+
+	assert.Equal(t, []slog.Attr{slog.String("loan_id", "loan-1"), slog.String("loan_reference", "REF-1")}, driver.attrs)
 }

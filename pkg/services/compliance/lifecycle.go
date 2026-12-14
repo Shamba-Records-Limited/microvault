@@ -9,12 +9,12 @@ import (
 	"gorm.io/datatypes"
 
 	pkgcompliance "github.com/Shamba-Records-Limited/microvault/pkg/compliance"
+	"github.com/Shamba-Records-Limited/microvault/pkg/compliance/didit"
 	"github.com/Shamba-Records-Limited/microvault/pkg/models"
 	"github.com/Shamba-Records-Limited/microvault/pkg/repository"
 )
 
-// defaultScreeningValidity matches the source design doc §17 Q9's
-// estimate ("3 months") — used when Deps.ScreeningValidity is zero.
+// defaultScreeningValidity is about three months, used when Deps.ScreeningValidity is zero.
 const defaultScreeningValidity = 90 * 24 * time.Hour
 
 // Service runs the KYB lifecycle described in doc.go.
@@ -22,6 +22,7 @@ type Service struct {
 	repo              repository.CounterpartyRepository
 	screener          pkgcompliance.Screener
 	screeningValidity time.Duration
+	requireVerified   bool
 	logger            *slog.Logger
 }
 
@@ -31,7 +32,10 @@ type Deps struct {
 	Repo              repository.CounterpartyRepository
 	Screener          pkgcompliance.Screener
 	ScreeningValidity time.Duration
-	Logger            *slog.Logger
+	// RequireKYBVerified refuses ApproveKYB until the KYB provider has
+	// approved the business; set when Didit is configured.
+	RequireKYBVerified bool
+	Logger             *slog.Logger
 }
 
 // NewService builds the lifecycle service.
@@ -48,12 +52,13 @@ func NewService(deps Deps) *Service {
 		repo:              deps.Repo,
 		screener:          deps.Screener,
 		screeningValidity: validity,
+		requireVerified:   deps.RequireKYBVerified,
 		logger:            logger.With("component", "compliance_lifecycle"),
 	}
 }
 
 // SubmitAddress validates address locally before writing anything — "a
-// typo should not cost an API call" (source design doc §13 step 1) — then
+// typo should not cost an API call" — then
 // records it. If the counterparty's KYB is already approved, it is
 // screened immediately; otherwise it waits at AddressStatusPending until
 // ApproveKYB screens it.
@@ -82,9 +87,9 @@ func (s *Service) SubmitAddress(ctx context.Context, counterpartyID, address str
 			// The address row is saved either way — a screening failure
 			// here is not a submission failure, it leaves the address at
 			// AddressStatusPending for a retry (via the admin's rescreen
-			// action), matching the source design doc §15's "Elliptic is
-			// down" degradation: onboarding stalls, nothing is corrupted.
-			s.logger.Error("initial screening failed after address submission",
+			// action): if the provider is down, onboarding stalls and nothing
+			// is corrupted.
+			s.logger.ErrorContext(ctx, "initial screening failed after address submission",
 				"address_id", addr.ID, "error", err)
 		}
 	}
@@ -92,9 +97,24 @@ func (s *Service) SubmitAddress(ctx context.Context, counterpartyID, address str
 	return addr, nil
 }
 
+// CanApproveKYB reports whether ApproveKYB would accept the counterparty's
+// verification: when the KYB provider is required, only after it approved.
+func (s *Service) CanApproveKYB(cp *models.Counterparty) bool {
+	return !s.requireVerified || cp.KYBSessionStatus == didit.StatusApproved
+}
+
 // ApproveKYB approves the counterparty's KYB status, then screens every
-// address already on file — source design doc §13 step 3.
+// address still waiting for it; addresses already decided keep their status.
 func (s *Service) ApproveKYB(ctx context.Context, counterpartyID, actor string) error {
+	if s.requireVerified {
+		cp, err := s.repo.GetByID(ctx, counterpartyID)
+		if err != nil {
+			return err
+		}
+		if !s.CanApproveKYB(cp) {
+			return ErrKYBNotVerified
+		}
+	}
 	if err := s.repo.ApproveKYB(ctx, counterpartyID, actor); err != nil {
 		return err
 	}
@@ -104,8 +124,11 @@ func (s *Service) ApproveKYB(ctx context.Context, counterpartyID, actor string) 
 		return err
 	}
 	for _, addr := range addrs {
+		if addr.Status != models.AddressStatusPending {
+			continue
+		}
 		if err := s.ScreenAndRecord(ctx, addr.ID); err != nil {
-			s.logger.Error("screening failed during KYB approval",
+			s.logger.ErrorContext(ctx, "screening failed during KYB approval",
 				"counterparty_id", counterpartyID, "address_id", addr.ID, "error", err)
 		}
 	}
@@ -113,17 +136,34 @@ func (s *Service) ApproveKYB(ctx context.Context, counterpartyID, actor string) 
 }
 
 // ScreenAndRecord is the core operation: screen one address via
-// pkg/compliance.Screener and apply the source design doc §13 step 4 /
-// §10 verdict branches. Also the admin's "rescreen now" action — screening
+// pkg/compliance.Screener and apply the verdict branches. Also the admin's "rescreen now" action — screening
 // is idempotent to call again, and address_screenings is append-only, so a
 // manual rescreen is simply another call to this with no separate path.
 func (s *Service) ScreenAndRecord(ctx context.Context, addressID string) error {
+	_, err := s.Rescreen(ctx, addressID)
+	return err
+}
+
+// Rescreen is ScreenAndRecord returning the screening it recorded.
+func (s *Service) Rescreen(ctx context.Context, addressID string) (*pkgcompliance.Screening, error) {
+	return s.screen(ctx, addressID, false)
+}
+
+// Recheck screens an address again after a provider's monitoring alert. It
+// can only tighten: a rejected or review verdict is applied, a clean one
+// only renews an address that is already approved or expired, and it never
+// queues an allowlist write, so a person's rejection or revocation stands.
+func (s *Service) Recheck(ctx context.Context, addressID string) (*pkgcompliance.Screening, error) {
+	return s.screen(ctx, addressID, true)
+}
+
+func (s *Service) screen(ctx context.Context, addressID string, tightenOnly bool) (*pkgcompliance.Screening, error) {
 	addr, err := s.repo.GetAddressByID(ctx, addressID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if addr.Counterparty == nil {
-		return ErrCounterpartyMissing
+		return nil, ErrCounterpartyMissing
 	}
 
 	screening, err := s.screener.ScreenAddress(ctx, pkgcompliance.ScreenRequest{
@@ -131,22 +171,24 @@ func (s *Service) ScreenAndRecord(ctx context.Context, addressID string) error {
 		CustomerReference: addr.Counterparty.EllipticCustomerReference,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	newStatus, expiresAt := s.applyVerdict(screening.Verdict)
+	if tightenOnly {
+		newStatus, expiresAt = tighten(addr.Status, newStatus, expiresAt)
+	}
 
 	// Queue the on-chain allow write only when the address is newly
-	// approved from a clean slate (onchain_state absent) — see the source
-	// design doc §13 step 4: "approved → queue an on-chain allowlist
-	// write; onchain_state goes absent → pending." A rescreen of an
+	// approved from a clean slate (onchain_state absent): approved queues
+	// an on-chain allowlist write and onchain_state goes absent → pending. A rescreen of an
 	// address that is already pending/approved/revoked must not touch
 	// onchain_state here: re-confirming a still-clean verdict is not a
 	// reason to re-queue a write, and an address a human explicitly
 	// revoked does not get silently re-queued by an automated rescreen —
 	// that needs its own deliberate admin action.
 	var newOnchainState *models.CounterpartyAddressOnchainState
-	if newStatus != nil && *newStatus == models.AddressStatusApproved && addr.OnchainState == models.OnchainStateAbsent {
+	if !tightenOnly && newStatus != nil && *newStatus == models.AddressStatusApproved && addr.OnchainState == models.OnchainStateAbsent {
 		state := models.OnchainStatePending
 		newOnchainState = &state
 	}
@@ -160,19 +202,50 @@ func (s *Service) ScreenAndRecord(ctx context.Context, addressID string) error {
 		EllipticAnalysisID:  screening.AnalysisID,
 		EllipticScreeningID: screening.ScreeningID,
 		ScreeningSource:     "sync",
+		Provider:            screening.Provider,
+		ProviderRef:         screening.ProviderRef,
 		RiskScore:           screening.RiskScore,
 		Sanctioned:          screening.Sanctioned,
 		Verdict:             string(screening.Verdict),
 		RawPayload:          datatypes.JSON(rawPayload),
 	}
 
-	return s.repo.RecordScreening(ctx, record, newStatus, newOnchainState, expiresAt)
+	if err := s.repo.RecordScreening(ctx, record, newStatus, newOnchainState, expiresAt); err != nil {
+		return nil, err
+	}
+	return screening, nil
+}
+
+// tighten limits an automated status change to one that never loosens what
+// is recorded: review and rejected apply (rejected is kept over review), and
+// approval applies only to an address that is approved or expired already.
+func tighten(current models.CounterpartyAddressStatus, next *models.CounterpartyAddressStatus, expires *time.Time) (*models.CounterpartyAddressStatus, *time.Time) {
+	if next == nil {
+		return nil, nil
+	}
+	switch *next {
+	case models.AddressStatusRejected:
+		return next, nil
+	case models.AddressStatusReview:
+		if current == models.AddressStatusRejected {
+			return nil, nil
+		}
+		return next, nil
+	default:
+		if current == models.AddressStatusApproved || current == models.AddressStatusExpired {
+			return next, expires
+		}
+		return nil, nil
+	}
 }
 
 // applyVerdict maps a compliance.Verdict to the address's next status and
-// expiry, per the source design doc §13 step 4 / §10's state table. A nil
+// expiry. A nil
 // status means "leave the address's current status untouched" — used for
 // VerdictPending so a rescreen that hasn't resolved yet can never silently
+// ScreeningExpiry is when an address approved now must be screened again.
+func (s *Service) ScreeningExpiry() time.Time { return time.Now().Add(s.screeningValidity) }
+
 // downgrade an address that was already approved.
 func (s *Service) applyVerdict(verdict pkgcompliance.Verdict) (*models.CounterpartyAddressStatus, *time.Time) {
 	status := func(v models.CounterpartyAddressStatus) *models.CounterpartyAddressStatus { return &v }
@@ -188,7 +261,7 @@ func (s *Service) applyVerdict(verdict pkgcompliance.Verdict) (*models.Counterpa
 	case pkgcompliance.VerdictUnscreenable:
 		// Provisional approval: no on-chain history to judge, so the
 		// address is allowed to deposit, but it is not a real "clean"
-		// verdict — the source design doc §4/§13 requires a mandatory
+		// verdict — it needs a mandatory
 		// rescreen on the address's first observed deposit. That trigger
 		// (the vault watcher noticing a first deposit from a provisional
 		// address) is Phase 5/6 wiring not built in this pass; for now
@@ -203,8 +276,7 @@ func (s *Service) applyVerdict(verdict pkgcompliance.Verdict) (*models.Counterpa
 		// VerdictPending, or anything not yet defined: leave the address's
 		// current status untouched — see the doc comment above. A
 		// screening row is still recorded by the caller; even a pending
-		// result is worth keeping, per the source design doc §12's
-		// append-only rule.
+		// result is worth keeping, since screenings are append-only.
 		return nil, nil
 	}
 }

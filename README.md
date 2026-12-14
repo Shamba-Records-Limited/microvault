@@ -21,12 +21,16 @@ https://drive.google.com/file/d/1vPvQThVGg2bDMLYC4Yd_cYwavyDlSrsj/view?usp=shari
 
 ## Documentation
 
-Full developer documentation lives in **[docs/](docs/README.md)** — covering the
-Soroban contracts, the Stellar Go client, and the off-ramp.
+Full developer documentation lives in **[docs/](docs/README.md)**, covering the
+Soroban contracts, the Stellar Go client, the off-ramp and on-ramp providers,
+the payment relay, mobile (USSD/SMS), M-Pesa, Airtel Money, compliance, and
+observability and alerting.
 
 ## Contributing
 
 Contributions are welcome! We are excited to see this project grow with help from the community.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Before we can merge your contribution, you will need to sign our **Contributor License Agreement (CLA)**. When you open a Pull Request, a bot will automatically check if you've signed and will guide you through the quick, one-time process if needed.
 

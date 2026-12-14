@@ -3,7 +3,7 @@ package database
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -57,6 +57,10 @@ func createConnection(cfg *config.PostgresConfig) (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to database: %w", err)
 	}
+	// Bind values stay out of spans: they carry phone numbers and national IDs.
+	if err := db.Use(tracingPlugin{}); err != nil {
+		return nil, fmt.Errorf("failed to install database tracing: %w", err)
+	}
 
 	// Configure connection pooling
 	sqlDB, err := db.DB()
@@ -71,7 +75,7 @@ func createConnection(cfg *config.PostgresConfig) (*gorm.DB, error) {
 }
 
 // Ready checks if a specific connection is alive
-func Ready(name string) bool {
+func Ready(ctx context.Context, name string) bool {
 	mutex.RLock()
 	db, exists := instances[name]
 
@@ -86,7 +90,7 @@ func Ready(name string) bool {
 		return false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
 
 	return sqlDB.PingContext(ctx) == nil
@@ -128,7 +132,7 @@ func CloseConnection(name string) error {
 		return err
 	}
 
-	log.Printf("Closing connection %s", name)
+	slog.Info("Closing connection", slog.String("name", name))
 
 	if err := sqlDB.Close(); err != nil {
 		return err
@@ -145,7 +149,7 @@ func CloseAll() error {
 
 	var errors []error
 
-	log.Printf("Closing all database connections")
+	slog.Info("Closing all database connections")
 	for name, db := range instances {
 		if sqlDB, err := db.DB(); err == nil {
 			if err := sqlDB.Close(); err != nil {

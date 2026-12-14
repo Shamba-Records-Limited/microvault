@@ -4,12 +4,19 @@
 //! management, credit delegation (borrow/repay), interest accrual, lock
 //! periods, operator patterns, and contract upgrades.
 
-use crate::{MicrovaultContract, MicrovaultContractClient, MicrovaultError};
-use soroban_sdk::{
-    testutils::{Address as _, Ledger, LedgerInfo},
-    token::{self, StellarAssetClient, TokenClient},
-    Address, Env, String,
+extern crate std;
+
+use crate::{
+    DataKey, MicrovaultContract, MicrovaultContractClient, MicrovaultError, WriteOffEntry,
 };
+use soroban_sdk::{
+    testutils::{Address as _, Ledger, LedgerInfo, MockAuth, MockAuthInvoke},
+    token::{self, StellarAssetClient, TokenClient},
+    Address, Env, IntoVal, String,
+};
+use stellar_contract_utils::math::Rounding;
+use stellar_tokens::fungible::total_supply::TotalSupplyStorageKey;
+use stellar_tokens::vault::Vault;
 
 /// Registers a Stellar asset contract and returns its address, token client,
 /// and admin client.
@@ -147,7 +154,7 @@ fn test_deposit() {
 }
 
 #[test]
-#[should_panic(expected = "Deposit exceeds maximum limit")]
+#[should_panic(expected = "Error(Contract, #4)")]
 fn test_deposit_exceeds_max_limit() {
     let env = Env::default();
     env.mock_all_auths();
@@ -762,26 +769,39 @@ fn test_repay_partial() {
 }
 
 #[test]
-fn test_repay_exceeds_debt() {
+fn test_repay_above_debt_is_capped() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _asset_address, token_client, token_admin, _owner, treasury, _guardian) =
+        setup_vault(&env);
+
+    let depositor = Address::generate(&env);
+    token_admin.mint(&depositor, &10_000_000i128);
+    client.deposit(&10_000_000i128, &depositor, &depositor, &depositor);
+    client.borrow(&treasury, &Address::generate(&env), &1_000_000i128);
+
+    token_admin.mint(&treasury, &5_000_000i128);
+    let before = token_client.balance(&treasury);
+    client.repay(&treasury, &5_000_000i128);
+    assert_eq!(before - token_client.balance(&treasury), 1_000_000);
+    assert_eq!(client.total_borrowed(), 0);
+    assert_eq!(client.available_liquidity(), 10_000_000);
+}
+
+#[test]
+fn test_repay_without_debt_fails() {
     let env = Env::default();
     env.mock_all_auths();
 
     let (client, _asset_address, _token_client, token_admin, _owner, treasury, _guardian) =
         setup_vault(&env);
 
-    // Depositor provides liquidity
-    let depositor = Address::generate(&env);
-    token_admin.mint(&depositor, &10_000_000i128);
-    client.deposit(&10_000_000i128, &depositor, &depositor, &depositor);
-
-    // Borrow small amount
-    let child_account = Address::generate(&env);
-    client.borrow(&treasury, &child_account, &1_000_000i128);
-
-    // Try to repay more than owed
-    token_admin.mint(&treasury, &5_000_000i128);
-    let result = client.try_repay(&treasury, &5_000_000i128);
-    assert_eq!(result, Err(Ok(MicrovaultError::RepayExceedsDebt)));
+    token_admin.mint(&treasury, &1_000_000i128);
+    assert_eq!(
+        client.try_repay(&treasury, &1_000_000i128),
+        Err(Ok(MicrovaultError::RepayExceedsDebt))
+    );
 }
 
 #[test]
@@ -856,7 +876,7 @@ fn test_repay_for_partial() {
 }
 
 #[test]
-fn test_repay_for_exceeds_debt() {
+fn test_repay_for_above_debt_is_capped() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -871,8 +891,9 @@ fn test_repay_for_exceeds_debt() {
     client.borrow(&treasury, &borrower, &1_000_000i128);
 
     token_admin.mint(&treasury, &5_000_000i128);
-    let result = client.try_repay_for(&treasury, &borrower, &5_000_000i128);
-    assert_eq!(result, Err(Ok(MicrovaultError::RepayExceedsDebt)));
+    client.repay_for(&treasury, &borrower, &5_000_000i128);
+    assert_eq!(client.total_borrowed(), 0);
+    assert_eq!(client.available_liquidity(), 10_000_000);
 }
 
 #[test]
@@ -999,7 +1020,7 @@ fn test_interest_accrual() {
     // Advance time by 1 year (for significant interest accrual)
     env.ledger().set(LedgerInfo {
         timestamp: 31_536_000, // 1 year in seconds
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1184,7 +1205,7 @@ fn test_full_credit_delegation_lifecycle() {
     // 3. Time passes, interest accrues
     env.ledger().set(LedgerInfo {
         timestamp: 2_592_000, // 30 days
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1279,7 +1300,7 @@ fn test_lock_applied_on_deposit() {
     // Set initial timestamp
     env.ledger().set(LedgerInfo {
         timestamp: 1000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1305,14 +1326,14 @@ fn test_lock_applied_on_deposit() {
 }
 
 #[test]
-#[should_panic(expected = "Shares are locked")]
+#[should_panic(expected = "Error(Contract, #12)")]
 fn test_withdraw_blocked_when_locked() {
     let env = Env::default();
     env.mock_all_auths();
 
     env.ledger().set(LedgerInfo {
         timestamp: 1000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1335,14 +1356,14 @@ fn test_withdraw_blocked_when_locked() {
 }
 
 #[test]
-#[should_panic(expected = "Shares are locked")]
+#[should_panic(expected = "Error(Contract, #12)")]
 fn test_redeem_blocked_when_locked() {
     let env = Env::default();
     env.mock_all_auths();
 
     env.ledger().set(LedgerInfo {
         timestamp: 1000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1371,7 +1392,7 @@ fn test_withdraw_allowed_after_lock_expires() {
 
     env.ledger().set(LedgerInfo {
         timestamp: 1000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1393,7 +1414,7 @@ fn test_withdraw_allowed_after_lock_expires() {
     // Advance time past lock period
     env.ledger().set(LedgerInfo {
         timestamp: 1000 + seven_days + 1,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 200,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1428,7 +1449,7 @@ fn test_deposit_resets_lock_to_full_period() {
 
     env.ledger().set(LedgerInfo {
         timestamp: 0,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1452,7 +1473,7 @@ fn test_deposit_resets_lock_to_full_period() {
     let six_days: u64 = 518400;
     env.ledger().set(LedgerInfo {
         timestamp: six_days,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 200,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1486,7 +1507,7 @@ fn test_deposit_does_not_shorten_existing_longer_lock() {
 
     env.ledger().set(LedgerInfo {
         timestamp: 0,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1509,7 +1530,7 @@ fn test_deposit_does_not_shorten_existing_longer_lock() {
     let one_day: u64 = 86400;
     env.ledger().set(LedgerInfo {
         timestamp: one_day,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 200,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1537,7 +1558,7 @@ fn test_small_deposit_on_large_balance_locks_full_period() {
 
     env.ledger().set(LedgerInfo {
         timestamp: 0,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1559,7 +1580,7 @@ fn test_small_deposit_on_large_balance_locks_full_period() {
     // Advance well past expiry.
     env.ledger().set(LedgerInfo {
         timestamp: seven_days + 1,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 200,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1586,7 +1607,7 @@ fn test_lock_after_expiry_creates_new_lock() {
 
     env.ledger().set(LedgerInfo {
         timestamp: 0,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1608,7 +1629,7 @@ fn test_lock_after_expiry_creates_new_lock() {
     // Advance past lock expiry (10 days)
     env.ledger().set(LedgerInfo {
         timestamp: 864000, // 10 days
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 200,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1637,7 +1658,7 @@ fn test_mint_also_applies_lock() {
 
     env.ledger().set(LedgerInfo {
         timestamp: 1000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1670,7 +1691,7 @@ fn test_transfer_blocked_while_sender_locked() {
 
     env.ledger().set(LedgerInfo {
         timestamp: 1000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1703,7 +1724,7 @@ fn test_transfer_from_blocked_while_owner_locked() {
 
     env.ledger().set(LedgerInfo {
         timestamp: 1000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1738,7 +1759,7 @@ fn test_transfer_allowed_after_lock_expires() {
 
     env.ledger().set(LedgerInfo {
         timestamp: 1000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1758,7 +1779,7 @@ fn test_transfer_allowed_after_lock_expires() {
     // Advance past the lock.
     env.ledger().set(LedgerInfo {
         timestamp: 1000 + seven_days + 1,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 200,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1796,7 +1817,7 @@ fn test_transfer_allowed_when_lock_period_is_zero() {
 }
 
 #[test]
-#[should_panic(expected = "Redemption exceeds maximum limit")]
+#[should_panic(expected = "Error(Contract, #13)")]
 fn test_redeem_enforces_max_withdraw_cap() {
     let env = Env::default();
     env.mock_all_auths();
@@ -1844,7 +1865,7 @@ fn test_is_locked_consistent_with_unlock_time() {
 
     env.ledger().set(LedgerInfo {
         timestamp: 1000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1864,7 +1885,7 @@ fn test_is_locked_consistent_with_unlock_time() {
     let halfway = 1000 + seven_days / 2;
     env.ledger().set(LedgerInfo {
         timestamp: halfway,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 200,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1883,7 +1904,7 @@ fn test_is_locked_consistent_with_unlock_time() {
     // One ledger before expiry: still locked, remaining == 1.
     env.ledger().set(LedgerInfo {
         timestamp: unlock_time - 1,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 201,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1897,7 +1918,7 @@ fn test_is_locked_consistent_with_unlock_time() {
     // At expiry: unlocked, remaining == 0.
     env.ledger().set(LedgerInfo {
         timestamp: unlock_time,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 202,
         network_id: Default::default(),
         base_reserve: 10,
@@ -1972,7 +1993,7 @@ fn test_borrow_index_increases_with_interest() {
     // Advance 30 days
     env.ledger().set(LedgerInfo {
         timestamp: 2_592_000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -2012,7 +2033,7 @@ fn test_borrow_index_monotonically_increases() {
     // Advance 30 days, get index
     env.ledger().set(LedgerInfo {
         timestamp: 2_592_000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -2025,7 +2046,7 @@ fn test_borrow_index_monotonically_increases() {
     // Advance to 60 days, get index
     env.ledger().set(LedgerInfo {
         timestamp: 5_184_000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 200,
         network_id: Default::default(),
         base_reserve: 10,
@@ -2038,7 +2059,7 @@ fn test_borrow_index_monotonically_increases() {
     // Advance to 365 days, get index
     env.ledger().set(LedgerInfo {
         timestamp: 31_536_000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 300,
         network_id: Default::default(),
         base_reserve: 10,
@@ -2081,7 +2102,7 @@ fn test_borrow_index_stable_without_borrows() {
     // Advance 1 year
     env.ledger().set(LedgerInfo {
         timestamp: 31_536_000,
-        protocol_version: 26,
+        protocol_version: 28,
         sequence_number: 100,
         network_id: Default::default(),
         base_reserve: 10,
@@ -2121,6 +2142,62 @@ fn test_upgrade_function_exists() {
     // Verify contract is functional before any hypothetical upgrade
     assert_eq!(client.total_assets(), 0);
     assert!(!client.paused());
+}
+
+/// Recreates the OZ 0.7.x layout: supply in the instance entry, no
+/// persistent entry.
+fn move_supply_to_legacy_entry(env: &Env, vault: &Address) {
+    env.as_contract(vault, || {
+        let key = TotalSupplyStorageKey::TotalSupply;
+        let supply: i128 = env.storage().persistent().get(&key).unwrap();
+        env.storage().persistent().remove(&key);
+        env.storage().instance().set(&key, &supply);
+    });
+}
+
+#[test]
+fn test_migrate_total_supply_restores_legacy_supply() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _asset, _token_client, _token_admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+
+    let shares = client.deposit(&1_000_000, &user, &user, &user);
+    let assets_before = client.preview_redeem(&shares);
+    move_supply_to_legacy_entry(&env, &client.address);
+    assert_eq!(client.total_supply(), 0);
+
+    assert_eq!(client.migrate_total_supply(), shares);
+    assert_eq!(client.total_supply(), shares);
+    assert_eq!(client.preview_redeem(&shares), assets_before);
+    assert_eq!(client.migrate_total_supply(), 0);
+    assert_eq!(client.total_supply(), shares);
+
+    assert_eq!(client.redeem(&shares, &user, &user, &user), assets_before);
+    assert_eq!(client.total_supply(), 0);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #104)")]
+fn test_unmigrated_supply_blocks_redeem() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _asset, _token_client, _token_admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+
+    client.deposit(&1_000_000, &user, &user, &user);
+    move_supply_to_legacy_entry(&env, &client.address);
+    client.redeem(&1_000, &user, &user, &user);
+}
+
+#[test]
+#[should_panic(expected = "Error(Auth, InvalidAction)")]
+fn test_migrate_total_supply_owner_only() {
+    let env = Env::default();
+    let (client, ..) = setup_vault(&env);
+    client.migrate_total_supply();
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -2297,11 +2374,10 @@ fn test_mint_blocked_when_not_allowed() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #113)")]
+#[should_panic(expected = "Error(Contract, #14)")]
 fn test_transfer_blocked_when_recipient_not_allowed() {
-    // Routed through `AllowList::transfer`, so the error is OZ's
-    // `FungibleTokenError::UserNotAllowed` (#113), not `AddressNotAllowed`
-    // (#14). Both mean "not allowlisted"; the deposit path raises the latter.
+    // Same `AddressNotAllowed` (#14) as the deposit path; OZ's
+    // `UserNotAllowed` (#113) from `AllowList::transfer` is never reached.
     let env = Env::default();
     env.mock_all_auths();
 
@@ -2320,7 +2396,7 @@ fn test_transfer_blocked_when_recipient_not_allowed() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #113)")]
+#[should_panic(expected = "Error(Contract, #14)")]
 fn test_transfer_from_blocked_when_recipient_not_allowed() {
     let env = Env::default();
     env.mock_all_auths();
@@ -2397,8 +2473,8 @@ fn test_revocation_blocks_deposits_but_not_redemption() {
     let transfer_result = share_client.try_transfer(&user, &recipient, &shares);
     assert!(transfer_result.is_err());
 
-    // Redemption still works: revocation stops new exposure, it does not
-    // freeze the position.
+    // Redemption still works inside the grace window: revocation stops new
+    // exposure and only freezes the position once the window closes.
     let assets_before = token_client.balance(&user);
     client.redeem(&shares, &user, &user, &user);
     assert!(token_client.balance(&user) > assets_before);
@@ -2422,4 +2498,1573 @@ fn test_disabling_enforcement_restores_open_access() {
     client.set_allowlist_enforced(&false);
     assert!(!client.allowlist_enforced());
     assert!(client.deposit(&1_000_000i128, &user, &user, &user) > 0);
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Exit Grace Period and Freeze
+// ─────────────────────────────────────────────────────────────────────
+
+const GRACE: u64 = 30 * 24 * 60 * 60;
+
+/// `withdraw`/`redeem` are trait methods, so their client surfaces the raw
+/// contract error rather than `MicrovaultError`.
+fn exit_closed() -> soroban_sdk::Error {
+    soroban_sdk::Error::from_contract_error(MicrovaultError::ExitWindowClosed as u32)
+}
+
+/// Enables the allowlist, allows `user`, deposits `amount` and returns the
+/// compliance role and the minted shares.
+fn enforced_deposit(
+    env: &Env,
+    client: &MicrovaultContractClient,
+    user: &Address,
+    amount: i128,
+) -> (Address, i128) {
+    let role = Address::generate(env);
+    enable_allowlist(client, &role);
+    client.allow_depositor(&role, user);
+    let shares = client.deposit(&amount, user, user, user);
+    (role, shares)
+}
+
+#[test]
+fn test_grace_period_defaults_to_30_days() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, ..) = setup_vault(&env);
+
+    assert_eq!(client.withdraw_grace_period(), GRACE);
+}
+
+#[test]
+fn test_revoke_starts_grace_then_freezes() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, shares) = enforced_deposit(&env, &client, &user, 2_000_000);
+    env.ledger().set_timestamp(1_000);
+
+    client.disallow_depositor(&role, &user);
+    assert_eq!(client.exit_deadline(&user), Some(1_000 + GRACE));
+    assert!(!client.is_frozen(&user));
+
+    client.withdraw(&500_000i128, &user, &user, &user);
+
+    env.ledger().set_timestamp(1_000 + GRACE);
+    assert!(client.is_frozen(&user));
+    assert_eq!(client.max_withdraw(&user), 0);
+    assert_eq!(client.max_redeem(&user), 0);
+    assert_eq!(
+        client.try_redeem(&(shares / 4), &user, &user, &user),
+        Err(Ok(exit_closed()))
+    );
+    assert_eq!(
+        client.try_withdraw(&100_000i128, &user, &user, &user),
+        Err(Ok(exit_closed()))
+    );
+}
+
+#[test]
+fn test_grace_skips_deposit_lock() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    client.set_lock_period(&(90 * 24 * 60 * 60));
+    let (role, shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    assert!(client.is_locked(&user));
+    assert!(client.try_redeem(&shares, &user, &user, &user).is_err());
+
+    client.disallow_depositor(&role, &user);
+
+    client.redeem(&shares, &user, &user, &user);
+    let share_client = token::Client::new(&env, &client.address);
+    assert_eq!(share_client.balance(&user), 0);
+}
+
+#[test]
+fn test_repeat_revoke_keeps_deadline() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, _shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    env.ledger().set_timestamp(1_000);
+    client.disallow_depositor(&role, &user);
+
+    env.ledger().set_timestamp(1_000 + GRACE - 1);
+    client.disallow_depositor(&role, &user);
+
+    assert_eq!(client.exit_deadline(&user), Some(1_000 + GRACE));
+}
+
+#[test]
+fn test_freeze_depositor_is_immediate() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    env.ledger().set_timestamp(5_000);
+
+    client.freeze_depositor(&role, &user);
+
+    assert!(!client.is_allowed(&user));
+    assert!(client.is_frozen(&user));
+    assert_eq!(client.exit_deadline(&user), Some(5_000));
+    assert_eq!(client.max_redeem(&user), 0);
+    assert_eq!(
+        client.try_redeem(&shares, &user, &user, &user),
+        Err(Ok(exit_closed()))
+    );
+}
+
+#[test]
+fn test_freeze_during_grace_pulls_deadline_in() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, _shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    env.ledger().set_timestamp(1_000);
+    client.disallow_depositor(&role, &user);
+
+    env.ledger().set_timestamp(2_000);
+    client.freeze_depositor(&role, &user);
+
+    assert_eq!(client.exit_deadline(&user), Some(2_000));
+    assert!(client.is_frozen(&user));
+}
+
+#[test]
+fn test_extend_exit_deadline_lifts_freeze() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    env.ledger().set_timestamp(1_000);
+    client.freeze_depositor(&role, &user);
+
+    client.extend_exit_deadline(&role, &user, &(1_000 + 7 * 24 * 60 * 60));
+
+    assert!(!client.is_frozen(&user));
+    assert!(!client.is_allowed(&user));
+    client.redeem(&shares, &user, &user, &user);
+}
+
+#[test]
+fn test_extend_exit_deadline_rejects_earlier_or_missing() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, _shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+
+    assert_eq!(
+        client.try_extend_exit_deadline(&role, &user, &10_000),
+        Err(Ok(MicrovaultError::InvalidExitDeadline))
+    );
+
+    env.ledger().set_timestamp(1_000);
+    client.disallow_depositor(&role, &user);
+    assert_eq!(
+        client.try_extend_exit_deadline(&role, &user, &(1_000 + GRACE)),
+        Err(Ok(MicrovaultError::InvalidExitDeadline))
+    );
+    assert_eq!(
+        client.try_extend_exit_deadline(&role, &user, &500),
+        Err(Ok(MicrovaultError::InvalidExitDeadline))
+    );
+}
+
+#[test]
+fn test_allow_depositor_clears_deadline_and_restores_lock() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    client.set_lock_period(&(90 * 24 * 60 * 60));
+    let (role, shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    client.freeze_depositor(&role, &user);
+
+    client.allow_depositor(&role, &user);
+
+    assert_eq!(client.exit_deadline(&user), None);
+    assert!(!client.is_frozen(&user));
+    assert!(client.try_redeem(&shares, &user, &user, &user).is_err());
+    assert!(client.is_locked(&user));
+}
+
+#[test]
+fn test_deadline_binds_only_while_enforced() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, shares) = enforced_deposit(&env, &client, &user, 2_000_000);
+    client.freeze_depositor(&role, &user);
+
+    client.set_allowlist_enforced(&false);
+    assert!(!client.is_frozen(&user));
+    client.redeem(&(shares / 2), &user, &user, &user);
+
+    client.set_allowlist_enforced(&true);
+    assert!(client.is_frozen(&user));
+    assert_eq!(
+        client.try_redeem(&(shares / 2), &user, &user, &user),
+        Err(Ok(exit_closed()))
+    );
+}
+
+#[test]
+fn test_spender_cannot_withdraw_for_frozen_owner() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    let spender = Address::generate(&env);
+    let share_client = token::Client::new(&env, &client.address);
+    share_client.approve(&user, &spender, &shares, &1_000);
+    client.freeze_depositor(&role, &user);
+
+    assert_eq!(
+        client.try_redeem(&shares, &spender, &user, &spender),
+        Err(Ok(exit_closed()))
+    );
+}
+
+#[test]
+fn test_zero_grace_freezes_on_revoke() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, _shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+
+    client.set_withdraw_grace_period(&0);
+    client.disallow_depositor(&role, &user);
+
+    assert_eq!(client.withdraw_grace_period(), 0);
+    assert!(client.is_frozen(&user));
+}
+
+#[test]
+fn test_set_withdraw_grace_period_requires_owner() {
+    let env = Env::default();
+    let (client, ..) = setup_vault(&env);
+
+    assert!(client.try_set_withdraw_grace_period(&0).is_err());
+}
+
+#[test]
+fn test_exit_mutators_require_compliance_role() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (_role, _shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    let stranger = Address::generate(&env);
+
+    assert_eq!(
+        client.try_freeze_depositor(&stranger, &user),
+        Err(Ok(MicrovaultError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_extend_exit_deadline(&stranger, &user, &u64::MAX),
+        Err(Ok(MicrovaultError::Unauthorized))
+    );
+    assert_eq!(client.exit_deadline(&user), None);
+}
+
+#[test]
+fn test_exit_deadline_events() {
+    use crate::{ExitDeadlineCleared, ExitDeadlineSet, WithdrawGracePeriodUpdated};
+    use soroban_sdk::{testutils::Events, Event};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, _shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    env.ledger().set_timestamp(1_000);
+
+    client.disallow_depositor(&role, &user);
+    let set = ExitDeadlineSet {
+        account: user.clone(),
+        deadline: 1_000 + GRACE,
+        frozen: false,
+    };
+    assert!(env
+        .events()
+        .all()
+        .events()
+        .contains(&set.to_xdr(&env, &client.address)));
+
+    client.freeze_depositor(&role, &user);
+    let frozen = ExitDeadlineSet {
+        account: user.clone(),
+        deadline: 1_000,
+        frozen: true,
+    };
+    assert!(env
+        .events()
+        .all()
+        .events()
+        .contains(&frozen.to_xdr(&env, &client.address)));
+
+    client.allow_depositor(&role, &user);
+    let cleared = ExitDeadlineCleared {
+        account: user.clone(),
+    };
+    assert!(env
+        .events()
+        .all()
+        .events()
+        .contains(&cleared.to_xdr(&env, &client.address)));
+
+    client.set_withdraw_grace_period(&86_400);
+    let updated = WithdrawGracePeriodUpdated {
+        old_period: GRACE,
+        new_period: 86_400,
+    };
+    assert!(env
+        .events()
+        .all()
+        .events()
+        .contains(&updated.to_xdr(&env, &client.address)));
+}
+
+#[test]
+fn test_pre_existing_revocation_has_no_deadline_until_revoked_again() {
+    // Mirrors an address revoked under the previous WASM: disallowed with no
+    // deadline. It exits freely until revoked again, which starts the window.
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _asset, _token, _admin, _owner, _treasury, _guardian, user) =
+        setup_vault_with_user(&env, 10_000_000);
+    let (role, _shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    env.as_contract(&client.address, || {
+        stellar_tokens::fungible::allowlist::AllowList::disallow_user(&env, &user);
+    });
+    assert!(!client.is_allowed(&user));
+    assert_eq!(client.exit_deadline(&user), None);
+    assert!(!client.is_frozen(&user));
+
+    env.ledger().set_timestamp(1_000);
+    client.disallow_depositor(&role, &user);
+    assert_eq!(client.exit_deadline(&user), Some(1_000 + GRACE));
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// max_* views match the spend paths; typed limit errors; one allowlist
+// error code
+// ─────────────────────────────────────────────────────────────────────
+
+fn contract_err(err: MicrovaultError) -> soroban_sdk::Error {
+    soroban_sdk::Error::from_contract_error(err as u32)
+}
+
+#[test]
+fn test_max_redeem_default_cap_does_not_clamp() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _a, _t, _ta, _o, _tr, _g, user) = setup_vault_with_user(&env, 50_000_000);
+    client.deposit(&50_000_000i128, &user, &user, &user);
+    assert_eq!(client.max_redeem(&user), client.balance(&user));
+}
+
+#[test]
+fn test_redeem_of_max_redeem_succeeds_under_cap() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _a, _t, _ta, _o, _tr, _g, user) = setup_vault_with_user(&env, 50_000_000);
+    client.deposit(&50_000_000i128, &user, &user, &user);
+    for cap in [1i128, 1_000, 10_000_000, 49_999_999] {
+        client.set_max_withdraw(&cap);
+        let max = client.max_redeem(&user);
+        assert!(client.preview_redeem(&max) <= cap);
+        assert!(client.try_redeem(&max, &user, &user, &user).is_ok());
+    }
+}
+
+#[test]
+fn test_max_redeem_agrees_with_max_withdraw() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _a, _t, _ta, _o, _tr, _g, user) = setup_vault_with_user(&env, 50_000_000);
+    client.deposit(&50_000_000i128, &user, &user, &user);
+    client.set_max_withdraw(&10_000_000i128);
+    let max = client.max_redeem(&user);
+    assert_eq!(client.preview_redeem(&max), client.max_withdraw(&user));
+}
+
+#[test]
+fn test_set_limits_reject_non_positive() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, ..) = setup_vault(&env);
+    for bad in [0i128, -1] {
+        assert_eq!(
+            client.try_set_max_deposit(&bad),
+            Err(Ok(contract_err(MicrovaultError::InvalidAmount)))
+        );
+        assert_eq!(
+            client.try_set_max_withdraw(&bad),
+            Err(Ok(contract_err(MicrovaultError::InvalidAmount)))
+        );
+    }
+    client.set_max_deposit(&i128::MAX);
+    client.set_max_withdraw(&i128::MAX);
+    assert_eq!(client.get_max_deposit(), i128::MAX);
+    assert_eq!(client.get_max_withdraw(), i128::MAX);
+}
+
+#[test]
+fn test_withdraw_over_cap_is_typed() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _a, _t, _ta, _o, _tr, _g, user) = setup_vault_with_user(&env, 50_000_000);
+    client.deposit(&50_000_000i128, &user, &user, &user);
+    client.set_max_withdraw(&1_000_000i128);
+    assert_eq!(
+        client.try_withdraw(&2_000_000i128, &user, &user, &user),
+        Err(Ok(contract_err(MicrovaultError::ExceedsMaxWithdraw)))
+    );
+}
+
+#[test]
+fn test_mint_enforces_max_deposit_cap() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _a, _t, _ta, _o, _tr, _g, user) = setup_vault_with_user(&env, 50_000_000);
+    client.set_max_deposit(&1_000_000i128);
+    let shares = client.preview_deposit(&40_000_000i128);
+    assert_eq!(
+        client.try_mint(&shares, &user, &user, &user),
+        Err(Ok(contract_err(MicrovaultError::ExceedsMaxDeposit)))
+    );
+}
+
+#[test]
+fn test_mint_of_max_mint_succeeds_under_cap() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _a, _t, _ta, _o, _tr, _g, user) = setup_vault_with_user(&env, 50_000_000);
+    client.set_max_deposit(&1_000_000i128);
+    let max = client.max_mint(&user);
+    assert!(client.preview_mint(&max) <= 1_000_000);
+    assert!(client.try_mint(&max, &user, &user, &user).is_ok());
+}
+
+#[test]
+fn test_max_withdraw_and_redeem_zero_while_locked() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _a, _t, _ta, _o, _tr, _g, user) = setup_vault_with_user(&env, 50_000_000);
+    client.set_lock_period(&86_400u64);
+    client.deposit(&50_000_000i128, &user, &user, &user);
+    assert!(client.is_locked(&user));
+    assert_eq!(client.max_withdraw(&user), 0);
+    assert_eq!(client.max_redeem(&user), 0);
+
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + 86_400);
+    assert!(!client.is_locked(&user));
+    assert_eq!(client.max_redeem(&user), client.balance(&user));
+}
+
+#[test]
+fn test_max_redeem_open_during_grace_despite_lock() {
+    // Grace skips the deposit lock in redeem, so the view must too.
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _a, _t, _ta, _o, _tr, _g, user) = setup_vault_with_user(&env, 10_000_000);
+    client.set_lock_period(&86_400u64);
+    let (role, shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    assert!(client.is_locked(&user));
+    client.disallow_depositor(&role, &user);
+    let max = client.max_redeem(&user);
+    assert_eq!(max, shares);
+    assert!(client.try_redeem(&max, &user, &user, &user).is_ok());
+}
+
+#[test]
+fn test_max_deposit_and_mint_zero_for_disallowed_receiver() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _a, _t, _ta, _o, _tr, _g, user) = setup_vault_with_user(&env, 10_000_000);
+    let role = Address::generate(&env);
+    enable_allowlist(&client, &role);
+    assert_eq!(client.max_deposit(&user), 0);
+    assert_eq!(client.max_mint(&user), 0);
+    client.allow_depositor(&role, &user);
+    assert!(client.max_deposit(&user) > 0);
+    assert!(client.max_mint(&user) > 0);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #14)")]
+fn test_transfer_from_disallowed_sender_is_address_not_allowed() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _a, _t, _ta, _o, _tr, _g, user) = setup_vault_with_user(&env, 10_000_000);
+    let (role, shares) = enforced_deposit(&env, &client, &user, 1_000_000);
+    let recipient = Address::generate(&env);
+    client.allow_depositor(&role, &recipient);
+    client.disallow_depositor(&role, &user);
+    let share_client = token::Client::new(&env, &client.address);
+    share_client.transfer(&user, &recipient, &shares);
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Share pricing counts outstanding debt
+// ─────────────────────────────────────────────────────────────────────
+
+const USDC: i128 = 10_000_000;
+
+/// Deploys a vault and funds `n` fresh lenders with `balance` each.
+fn setup_lenders<'a>(
+    env: &'a Env,
+    n: usize,
+    balance: i128,
+) -> (
+    MicrovaultContractClient<'a>,
+    TokenClient<'a>,
+    StellarAssetClient<'a>,
+    Address,
+    Address,
+    std::vec::Vec<Address>,
+) {
+    env.mock_all_auths();
+    let (client, _asset, token_client, token_admin, _owner, treasury, guardian) = setup_vault(env);
+    let lenders = (0..n)
+        .map(|_| {
+            let lender = Address::generate(env);
+            token_admin.mint(&lender, &balance);
+            lender
+        })
+        .collect();
+    (
+        client,
+        token_client,
+        token_admin,
+        treasury,
+        guardian,
+        lenders,
+    )
+}
+
+fn advance(env: &Env, seconds: u64) {
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + seconds);
+}
+
+fn assert_close(actual: i128, expected: i128, tolerance: i128) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{actual} is not within {tolerance} of {expected}"
+    );
+}
+
+#[test]
+fn test_pricing_matches_oz_when_nothing_is_borrowed() {
+    let env = Env::default();
+    let (client, _t, token_admin, _treasury, _g, lenders) = setup_lenders(&env, 2, 100_000 * USDC);
+    client.deposit(&(12_345 * USDC + 7), &lenders[0], &lenders[0], &lenders[0]);
+    token_admin.mint(&lenders[1], &(3_333 * USDC));
+    client.bump_yield(&lenders[1], &(3_333 * USDC));
+
+    env.as_contract(&client.address, || {
+        for amount in [0i128, 1, 7, 999_999, 1_000_000_001, 55_555 * USDC] {
+            for ceil in [false, true] {
+                let rounding = || {
+                    if ceil {
+                        Rounding::Ceil
+                    } else {
+                        Rounding::Floor
+                    }
+                };
+                assert_eq!(
+                    MicrovaultContract::to_shares(&env, amount, rounding()),
+                    Vault::convert_to_shares_with_rounding(&env, amount, rounding())
+                );
+                assert_eq!(
+                    MicrovaultContract::to_assets(&env, amount, rounding()),
+                    Vault::convert_to_assets_with_rounding(&env, amount, rounding())
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn test_borrow_does_not_mark_lenders_down() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.deposit(&(10_000 * USDC), a, a, a);
+    let before = client.preview_redeem(&client.balance(a));
+    client.borrow(&treasury, &Address::generate(&env), &(8_000 * USDC));
+    assert_close(client.preview_redeem(&client.balance(a)), before, 1);
+    assert_close(
+        client.total_assets(),
+        client.convert_to_assets(&client.total_supply()),
+        1,
+    );
+}
+
+#[test]
+fn test_deposit_while_borrowed_gets_fair_shares() {
+    let env = Env::default();
+    let (client, _t, token_admin, treasury, _g, lenders) = setup_lenders(&env, 2, 10_000 * USDC);
+    let (a, b) = (&lenders[0], &lenders[1]);
+    client.deposit(&(10_000 * USDC), a, a, a);
+    client.borrow(&treasury, &Address::generate(&env), &(8_000 * USDC));
+
+    client.deposit(&(2_000 * USDC), b, b, b);
+    assert_close(client.balance(b) * 5, client.balance(a), 5 * 1_000_000);
+
+    token_admin.mint(&treasury, &(8_000 * USDC));
+    client.repay(&treasury, &(8_000 * USDC));
+    assert_close(client.preview_redeem(&client.balance(a)), 10_000 * USDC, 2);
+    assert_close(client.preview_redeem(&client.balance(b)), 2_000 * USDC, 2);
+}
+
+#[test]
+fn test_previews_match_execution_with_debt_outstanding() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 2, 50_000 * USDC);
+    let (a, b) = (&lenders[0], &lenders[1]);
+    client.deposit(&(20_000 * USDC), a, a, a);
+    client.borrow(&treasury, &Address::generate(&env), &(15_000 * USDC));
+    advance(&env, 90 * 86_400);
+
+    let expected_shares = client.preview_deposit(&(1_234 * USDC + 5));
+    assert_eq!(
+        client.deposit(&(1_234 * USDC + 5), b, b, b),
+        expected_shares
+    );
+
+    let expected_assets = client.preview_mint(&1_000_000_000);
+    assert_eq!(client.mint(&1_000_000_000, b, b, b), expected_assets);
+
+    let shares = client.balance(b) / 3;
+    let expected_out = client.preview_redeem(&shares);
+    assert_eq!(client.redeem(&shares, b, b, b), expected_out);
+
+    let expected_burn = client.preview_withdraw(&(100 * USDC));
+    assert_eq!(client.withdraw(&(100 * USDC), b, b, b), expected_burn);
+}
+
+#[test]
+fn test_round_trip_never_profits_with_debt_outstanding() {
+    let env = Env::default();
+    let (client, token_client, _ta, treasury, _g, lenders) = setup_lenders(&env, 2, 50_000 * USDC);
+    let (a, b) = (&lenders[0], &lenders[1]);
+    client.deposit(&(20_000 * USDC), a, a, a);
+    client.borrow(&treasury, &Address::generate(&env), &(10_000 * USDC));
+    advance(&env, 30 * 86_400);
+
+    for amount in [333i128, 7 * USDC + 3, 5_000 * USDC] {
+        let before = token_client.balance(b);
+        let shares = client.deposit(&amount, b, b, b);
+        client.redeem(&shares, b, b, b);
+        assert!(token_client.balance(b) <= before);
+    }
+}
+
+#[test]
+fn test_interest_raises_share_value_before_repayment() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.deposit(&(10_000 * USDC), a, a, a);
+    client.borrow(&treasury, &Address::generate(&env), &(8_000 * USDC));
+    advance(&env, 365 * 86_400);
+    client.accrue();
+    let interest = client.total_borrowed() - 8_000 * USDC;
+    assert!(interest > 0);
+    assert_close(
+        client.preview_redeem(&client.balance(a)),
+        10_000 * USDC + interest,
+        2,
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// A deposit in someone else's name needs their consent
+// ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_third_party_deposit_needs_receiver_auth() {
+    let env = Env::default();
+    let (client, token_client, token_admin, _treasury, _g, lenders) =
+        setup_lenders(&env, 1, 10_000 * USDC);
+    let victim = &lenders[0];
+    let attacker = Address::generate(&env);
+    token_admin.mint(&attacker, &10);
+    client.set_lock_period(&604_800u64);
+    client.deposit(&(1_000 * USDC), victim, victim, victim);
+    let unlock = client.get_unlock_time(victim);
+
+    advance(&env, 604_000);
+    let deposit_args = (1i128, victim.clone(), attacker.clone(), attacker.clone()).into_val(&env);
+    let transfer = MockAuthInvoke {
+        contract: &token_client.address,
+        fn_name: "transfer",
+        args: (attacker.clone(), client.address.clone(), 1i128).into_val(&env),
+        sub_invokes: &[],
+    };
+    let attacker_auth = MockAuth {
+        address: &attacker,
+        invoke: &MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "deposit",
+            args: deposit_args,
+            sub_invokes: core::slice::from_ref(&transfer),
+        },
+    };
+
+    let result = client
+        .mock_auths(&[attacker_auth])
+        .try_deposit(&1, victim, &attacker, &attacker);
+    assert!(result.is_err());
+    assert_eq!(client.get_unlock_time(victim), unlock);
+
+    let victim_invoke = MockAuthInvoke {
+        contract: &client.address,
+        fn_name: "deposit",
+        args: (1i128, victim.clone(), attacker.clone(), attacker.clone()).into_val(&env),
+        sub_invokes: &[],
+    };
+    let attacker_invoke = MockAuthInvoke {
+        contract: &client.address,
+        fn_name: "deposit",
+        args: (1i128, victim.clone(), attacker.clone(), attacker.clone()).into_val(&env),
+        sub_invokes: core::slice::from_ref(&transfer),
+    };
+    client
+        .mock_auths(&[
+            MockAuth {
+                address: &attacker,
+                invoke: &attacker_invoke,
+            },
+            MockAuth {
+                address: victim,
+                invoke: &victim_invoke,
+            },
+        ])
+        .deposit(&1, victim, &attacker, &attacker);
+    assert!(client.get_unlock_time(victim) > unlock);
+}
+
+#[test]
+fn test_self_deposit_needs_one_signature() {
+    let env = Env::default();
+    let (client, _t, _ta, _treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.deposit(&(1_000 * USDC), a, a, a);
+    let signers: std::vec::Vec<Address> = env.auths().into_iter().map(|(who, _)| who).collect();
+    assert_eq!(signers, std::vec![a.clone()]);
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Accrual overflow and the rate ceiling
+// ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_accrual_overflow_panics_instead_of_dropping_interest() {
+    let env = Env::default();
+    let (client, _t, _ta, _treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.deposit(&(1_000 * USDC), a, a, a);
+    env.as_contract(&client.address, || {
+        env.storage()
+            .instance()
+            .set(&DataKey::ScaledDebt, &(i128::MAX / 2));
+    });
+    advance(&env, 365 * 86_400);
+    assert_eq!(
+        client.try_accrue().err().unwrap().unwrap(),
+        MicrovaultError::MathOverflow.into()
+    );
+}
+
+#[test]
+fn test_max_borrow_rate_caps_the_curve() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.deposit(&(10_000 * USDC), a, a, a);
+    client.borrow(&treasury, &Address::generate(&env), &(8_000 * USDC));
+    client.withdraw(&(1_500 * USDC), a, a, a);
+
+    let ceiling = 300_000_000_000_000_000i128;
+    assert_eq!(client.max_borrow_rate(), None);
+    assert!(client.borrow_apr() > ceiling);
+    client.set_max_borrow_rate(&ceiling);
+    assert_eq!(client.max_borrow_rate(), Some(ceiling));
+    assert_eq!(client.borrow_apr(), ceiling);
+}
+
+#[test]
+fn test_max_borrow_rate_must_be_positive() {
+    let env = Env::default();
+    let (client, ..) = setup_lenders(&env, 0, 0);
+    assert_eq!(
+        client.try_set_max_borrow_rate(&0).err().unwrap().unwrap(),
+        MicrovaultError::InvalidAmount.into()
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Write-offs
+// ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_write_off_marks_lenders_down_by_debt_with_interest() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    let borrower = Address::generate(&env);
+    client.deposit(&(10_000 * USDC), a, a, a);
+
+    let origin = client.get_borrow_index();
+    client.borrow(&treasury, &borrower, &(2_000 * USDC));
+    client.borrow(&treasury, &Address::generate(&env), &(3_000 * USDC));
+    advance(&env, 180 * 86_400);
+
+    let index = client.get_borrow_index();
+    let owed = (2_000 * USDC * index + origin - 1) / origin;
+    let debt_before = client.total_borrowed();
+    let value_before = client.preview_redeem(&client.balance(a));
+
+    assert_eq!(client.write_off(&borrower, &(2_000 * USDC), &origin), owed);
+    assert_eq!(client.total_borrowed(), debt_before - owed);
+    assert_close(
+        client.preview_redeem(&client.balance(a)),
+        value_before - owed,
+        2,
+    );
+}
+
+#[test]
+fn test_write_off_is_capped_at_outstanding_debt() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.deposit(&(10_000 * USDC), a, a, a);
+    let origin = client.get_borrow_index();
+    client.borrow(&treasury, &Address::generate(&env), &(1_000 * USDC));
+    let debt = client.total_borrowed();
+    assert_eq!(
+        client.write_off(&Address::generate(&env), &(5_000 * USDC), &origin),
+        debt
+    );
+    assert_eq!(client.total_borrowed(), 0);
+}
+
+#[test]
+fn test_write_off_rejects_an_index_from_the_future() {
+    let env = Env::default();
+    let (client, ..) = setup_lenders(&env, 0, 0);
+    let index = client.get_borrow_index();
+    assert_eq!(
+        client
+            .try_write_off(&Address::generate(&env), &USDC, &(index + 1))
+            .err()
+            .unwrap()
+            .unwrap(),
+        MicrovaultError::InvalidAmount.into()
+    );
+}
+
+#[test]
+fn test_write_off_and_cushion_run_while_paused() {
+    let env = Env::default();
+    let (client, _t, token_admin, treasury, guardian, lenders) =
+        setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.deposit(&(10_000 * USDC), a, a, a);
+    let origin = client.get_borrow_index();
+    client.borrow(&treasury, &Address::generate(&env), &(1_000 * USDC));
+    let value_before = client.preview_redeem(&client.balance(a));
+
+    client.pause(&guardian);
+    let lost = client.write_off(&Address::generate(&env), &(1_000 * USDC), &origin);
+    token_admin.mint(&treasury, &lost);
+    client.bump_yield(&treasury, &lost);
+    assert_close(client.preview_redeem(&client.balance(a)), value_before, 2);
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Withdrawal queue
+// ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_queue_fills_oldest_first_and_blocks_instant_exits() {
+    let env = Env::default();
+    let (client, token_client, token_admin, treasury, _g, lenders) =
+        setup_lenders(&env, 3, 10_000 * USDC);
+    let (a, b, c) = (&lenders[0], &lenders[1], &lenders[2]);
+    client.deposit(&(6_000 * USDC), a, a, a);
+    client.deposit(&(4_000 * USDC), b, b, b);
+    client.deposit(&(100 * USDC), c, c, c);
+    client.borrow(&treasury, &Address::generate(&env), &(8_000 * USDC));
+
+    let a_shares = client.balance(a);
+    let a_id = client.request_redeem(a, a, &a_shares);
+    let b_id = client.request_redeem(b, b, &client.balance(b));
+    assert_eq!((a_id, b_id), (0, 1));
+    assert_eq!(client.balance(a), 0);
+    assert_eq!(client.queue_length(), 2);
+
+    let queued: soroban_sdk::Error = MicrovaultError::QueueNotEmpty.into();
+    assert_eq!(
+        client.try_redeem(&USDC, c, c, c).err().unwrap().unwrap(),
+        queued
+    );
+    assert_eq!(
+        client.try_withdraw(&USDC, c, c, c).err().unwrap().unwrap(),
+        queued
+    );
+    assert_eq!(
+        client
+            .try_borrow(&treasury, &Address::generate(&env), &USDC)
+            .err()
+            .unwrap()
+            .unwrap(),
+        MicrovaultError::QueueNotEmpty
+    );
+    assert_eq!(client.max_redeem(c), 0);
+    assert_eq!(client.max_withdraw(c), 0);
+
+    let a_before = token_client.balance(a);
+    assert_eq!(client.process_queue(&10), 1);
+    let first_fill = token_client.balance(a) - a_before;
+    assert_close(first_fill, 2_100 * USDC, 2);
+    assert_eq!(
+        client.queue_entry(&b_id).unwrap().shares,
+        client.queued_shares() - client.queue_entry(&a_id).unwrap().shares
+    );
+    assert_eq!(token_client.balance(b), 6_000 * USDC);
+
+    token_admin.mint(&treasury, &(8_000 * USDC));
+    client.repay(&treasury, &(8_000 * USDC));
+    client.process_queue(&10);
+    assert_close(token_client.balance(a) - a_before, 6_000 * USDC, 2);
+    assert_close(token_client.balance(b), 10_000 * USDC, 2);
+    assert_eq!(client.queued_shares(), 0);
+    assert_eq!(client.queue_length(), 0);
+
+    assert!(client.try_redeem(&client.balance(c), c, c, c).is_ok());
+}
+
+#[test]
+fn test_queued_shares_bear_a_write_off_before_they_are_filled() {
+    let env = Env::default();
+    let (client, token_client, token_admin, treasury, _g, lenders) =
+        setup_lenders(&env, 2, 10_000 * USDC);
+    let (a, b) = (&lenders[0], &lenders[1]);
+    client.deposit(&(6_000 * USDC), a, a, a);
+    client.deposit(&(4_000 * USDC), b, b, b);
+    let origin = client.get_borrow_index();
+    client.borrow(&treasury, &Address::generate(&env), &(8_000 * USDC));
+
+    client.request_redeem(a, a, &client.balance(a));
+    client.write_off(&Address::generate(&env), &(4_000 * USDC), &origin);
+    token_admin.mint(&treasury, &(4_000 * USDC));
+    client.repay(&treasury, &(4_000 * USDC));
+
+    let before = token_client.balance(a);
+    client.process_queue(&10);
+    assert_close(token_client.balance(a) - before, 3_600 * USDC, 2);
+}
+
+#[test]
+fn test_cancel_returns_shares_and_the_queue_skips_the_hole() {
+    let env = Env::default();
+    let (client, token_client, _ta, treasury, _g, lenders) = setup_lenders(&env, 3, 10_000 * USDC);
+    let (a, b, c) = (&lenders[0], &lenders[1], &lenders[2]);
+    for lender in [a, b, c] {
+        client.deposit(&(1_000 * USDC), lender, lender, lender);
+    }
+    client.borrow(&treasury, &Address::generate(&env), &(1_500 * USDC));
+    let ids: std::vec::Vec<u64> = [a, b, c]
+        .iter()
+        .map(|lender| client.request_redeem(lender, lender, &client.balance(lender)))
+        .collect();
+
+    let b_shares = client.queue_entry(&ids[1]).unwrap().shares;
+    client.cancel_redeem(&ids[1]);
+    assert_eq!(client.balance(b), b_shares);
+    assert!(client.queue_entry(&ids[1]).is_none());
+
+    let c_shares = client.queue_entry(&ids[2]).unwrap().shares;
+    let before = token_client.balance(c);
+    client.process_queue(&10);
+    assert!(client.queue_entry(&ids[0]).is_none());
+    assert!(client.queue_entry(&ids[2]).unwrap().shares < c_shares);
+    assert_close(token_client.balance(c) - before, 500 * USDC, 2);
+    assert_eq!(client.queue_head(), ids[2]);
+}
+
+#[test]
+fn test_frozen_owner_gets_queued_shares_back_unpaid() {
+    let env = Env::default();
+    let (client, token_client, _ta, treasury, _g, lenders) = setup_lenders(&env, 2, 10_000 * USDC);
+    let (a, b) = (&lenders[0], &lenders[1]);
+    let role = Address::generate(&env);
+    enable_allowlist(&client, &role);
+    client.allow_depositor(&role, a);
+    client.allow_depositor(&role, b);
+    client.deposit(&(1_000 * USDC), a, a, a);
+    client.deposit(&(1_000 * USDC), b, b, b);
+    client.borrow(&treasury, &Address::generate(&env), &(1_600 * USDC));
+
+    let a_shares = client.balance(a);
+    client.request_redeem(a, a, &a_shares);
+    client.request_redeem(b, b, &client.balance(b));
+    client.freeze_depositor(&role, a);
+
+    let a_cash = token_client.balance(a);
+    let b_cash = token_client.balance(b);
+    client.process_queue(&10);
+    assert_eq!(client.balance(a), a_shares);
+    assert_eq!(token_client.balance(a), a_cash);
+    assert!(token_client.balance(b) > b_cash);
+}
+
+#[test]
+fn test_request_below_minimum_is_rejected() {
+    let env = Env::default();
+    let (client, _t, _ta, _treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.deposit(&(9 * USDC), a, a, a);
+    assert_eq!(client.min_queue_assets(), 10 * USDC);
+    assert_eq!(
+        client
+            .try_request_redeem(a, a, &client.balance(a))
+            .err()
+            .unwrap()
+            .unwrap(),
+        MicrovaultError::QueueRequestTooSmall.into()
+    );
+    client.set_min_queue_assets(&USDC);
+    assert!(client.try_request_redeem(a, a, &client.balance(a)).is_ok());
+}
+
+#[test]
+fn test_locked_owner_cannot_queue() {
+    let env = Env::default();
+    let (client, _t, _ta, _treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.set_lock_period(&86_400u64);
+    client.deposit(&(100 * USDC), a, a, a);
+    assert_eq!(
+        client
+            .try_request_redeem(a, a, &client.balance(a))
+            .err()
+            .unwrap()
+            .unwrap(),
+        MicrovaultError::SharesLocked.into()
+    );
+}
+
+#[test]
+fn test_process_queue_respects_max_entries_and_pause() {
+    let env = Env::default();
+    let (client, _t, _ta, _treasury, guardian, lenders) = setup_lenders(&env, 3, 10_000 * USDC);
+    for lender in &lenders {
+        client.deposit(&(100 * USDC), lender, lender, lender);
+        client.request_redeem(lender, lender, &client.balance(lender));
+    }
+
+    client.pause(&guardian);
+    assert!(client.try_process_queue(&10).is_err());
+    client.cancel_redeem(&2);
+    client.unpause(&client.get_owner().unwrap());
+
+    assert_eq!(client.process_queue(&1), 1);
+    assert_eq!(client.queue_head(), 1);
+    assert_eq!(client.process_queue(&10), 2);
+    assert_eq!(client.queued_shares(), 0);
+    assert_eq!(client.queue_length(), 0);
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Write-off batches
+// ─────────────────────────────────────────────────────────────────────
+
+fn entry(borrower: &Address, principal: i128, origin_index: i128) -> WriteOffEntry {
+    WriteOffEntry {
+        borrower: borrower.clone(),
+        principal,
+        origin_index,
+    }
+}
+
+#[test]
+fn test_write_off_batch_matches_single_write_offs() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, guardian, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.deposit(&(10_000 * USDC), a, a, a);
+    let (b1, b2, b3) = (
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    );
+    let origin = client.get_borrow_index();
+    client.borrow(&treasury, &b1, &(1_000 * USDC));
+    client.borrow(&treasury, &b2, &(2_000 * USDC));
+    client.borrow(&treasury, &b3, &(3_000 * USDC));
+    advance(&env, 120 * 86_400);
+
+    let index = client.get_borrow_index();
+    let owed = |p: i128| (p * index + origin - 1) / origin;
+    let debt_before = client.total_borrowed();
+
+    client.pause(&guardian);
+    let total = client.write_off_batch(&soroban_sdk::vec![
+        &env,
+        entry(&b1, 1_000 * USDC, origin),
+        entry(&b2, 2_000 * USDC, origin),
+    ]);
+
+    assert_eq!(total, owed(1_000 * USDC) + owed(2_000 * USDC));
+    assert_close(client.total_borrowed(), debt_before - total, 1);
+    assert!(client.total_borrowed() <= debt_before - total);
+}
+
+#[test]
+fn test_write_off_batch_rejects_empty_and_oversized() {
+    let env = Env::default();
+    let (client, ..) = setup_lenders(&env, 0, 0);
+    let invalid: soroban_sdk::Error = MicrovaultError::InvalidAmount.into();
+    assert_eq!(
+        client
+            .try_write_off_batch(&soroban_sdk::vec![&env])
+            .err()
+            .unwrap()
+            .unwrap(),
+        invalid
+    );
+
+    let index = client.get_borrow_index();
+    let mut many = soroban_sdk::Vec::new(&env);
+    for _ in 0..51 {
+        many.push_back(entry(&Address::generate(&env), USDC, index));
+    }
+    assert_eq!(
+        client.try_write_off_batch(&many).err().unwrap().unwrap(),
+        invalid
+    );
+}
+
+#[test]
+fn test_write_off_batch_reverts_whole_on_an_invalid_entry() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let a = &lenders[0];
+    client.deposit(&(10_000 * USDC), a, a, a);
+    let origin = client.get_borrow_index();
+    client.borrow(&treasury, &Address::generate(&env), &(1_000 * USDC));
+    let debt = client.total_borrowed();
+
+    let result = client.try_write_off_batch(&soroban_sdk::vec![
+        &env,
+        entry(&Address::generate(&env), 500 * USDC, origin),
+        entry(
+            &Address::generate(&env),
+            500 * USDC,
+            origin + 1_000_000_000_000_000_000
+        ),
+    ]);
+
+    assert!(result.is_err());
+    assert_eq!(client.total_borrowed(), debt);
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Exit receiver screening
+// ─────────────────────────────────────────────────────────────────────
+
+fn not_allowed() -> soroban_sdk::Error {
+    soroban_sdk::Error::from_contract_error(MicrovaultError::AddressNotAllowed as u32)
+}
+
+#[test]
+fn test_exits_to_unlisted_third_party_are_refused() {
+    let env = Env::default();
+    let (client, token_client, _ta, _t, _g, lenders) = setup_lenders(&env, 1, 100 * USDC);
+    let owner = &lenders[0];
+    let (_role, _shares) = enforced_deposit(&env, &client, owner, 50 * USDC);
+    let outsider = Address::generate(&env);
+
+    let shares = client.preview_withdraw(&USDC);
+    assert_eq!(
+        client
+            .try_redeem(&shares, &outsider, owner, owner)
+            .err()
+            .unwrap()
+            .unwrap(),
+        not_allowed()
+    );
+    assert_eq!(
+        client
+            .try_withdraw(&USDC, &outsider, owner, owner)
+            .err()
+            .unwrap()
+            .unwrap(),
+        not_allowed()
+    );
+    assert_eq!(
+        client
+            .try_request_redeem(owner, &outsider, &client.balance(owner))
+            .err()
+            .unwrap()
+            .unwrap(),
+        not_allowed()
+    );
+    assert_eq!(token_client.balance(&outsider), 0);
+}
+
+#[test]
+fn test_exits_to_self_or_listed_party_succeed() {
+    let env = Env::default();
+    let (client, token_client, _ta, _t, _g, lenders) = setup_lenders(&env, 2, 100 * USDC);
+    let (owner, listed) = (&lenders[0], &lenders[1]);
+    let (role, _shares) = enforced_deposit(&env, &client, owner, 50 * USDC);
+    client.allow_depositor(&role, listed);
+
+    let listed_before = token_client.balance(listed);
+    client.withdraw(&USDC, listed, owner, owner);
+    assert_eq!(token_client.balance(listed) - listed_before, USDC);
+
+    client.disallow_depositor(&role, owner);
+    let owner_before = token_client.balance(owner);
+    client.withdraw(&USDC, owner, owner, owner);
+    assert_eq!(token_client.balance(owner) - owner_before, USDC);
+    client.withdraw(&USDC, listed, owner, owner);
+    assert_eq!(token_client.balance(listed) - listed_before, 2 * USDC);
+}
+
+#[test]
+fn test_third_party_receiver_unscreened_while_enforcement_off() {
+    let env = Env::default();
+    let (client, token_client, _ta, _t, _g, lenders) = setup_lenders(&env, 1, 100 * USDC);
+    let owner = &lenders[0];
+    client.deposit(&(50 * USDC), owner, owner, owner);
+    let outsider = Address::generate(&env);
+    client.withdraw(&USDC, &outsider, owner, owner);
+    assert_eq!(token_client.balance(&outsider), USDC);
+}
+
+#[test]
+fn test_queued_request_to_since_disallowed_receiver_is_returned() {
+    let env = Env::default();
+    let (client, token_client, _ta, treasury, _g, lenders) = setup_lenders(&env, 2, 1_000 * USDC);
+    let (owner, receiver) = (&lenders[0], &lenders[1]);
+    let (role, shares) = enforced_deposit(&env, &client, owner, 500 * USDC);
+    client.allow_depositor(&role, receiver);
+    client.borrow(&treasury, &treasury, &(400 * USDC));
+
+    let id = client.request_redeem(owner, receiver, &shares);
+    client.disallow_depositor(&role, receiver);
+    let receiver_before = token_client.balance(receiver);
+    token_admin_repay(&env, &client, &treasury);
+    client.process_queue(&10);
+
+    assert!(client.queue_entry(&id).is_none());
+    assert_eq!(client.queued_shares(), 0);
+    assert_eq!(client.balance(owner), shares);
+    assert_eq!(token_client.balance(receiver), receiver_before);
+}
+
+fn token_admin_repay(env: &Env, client: &MicrovaultContractClient, treasury: &Address) {
+    let asset = client.query_asset();
+    StellarAssetClient::new(env, &asset).mint(treasury, &(1_000 * USDC));
+    client.repay(treasury, &(1_000 * USDC));
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Scaled debt
+// ─────────────────────────────────────────────────────────────────────
+
+fn ceil_div(a: i128, b: i128) -> i128 {
+    (a + b - 1) / b
+}
+
+#[test]
+fn test_small_debt_keeps_accruing_under_frequent_accrual() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let l = &lenders[0];
+    client.deposit(&(1_000 * USDC), l, l, l);
+    client.borrow(&treasury, &treasury, &(USDC / 10));
+    let i0 = client.get_borrow_index();
+    let b0 = client.total_borrowed();
+    for _ in 0..200 {
+        advance(&env, 20);
+        client.accrue();
+    }
+    let i1 = client.get_borrow_index();
+    let booked = client.total_borrowed();
+    assert!(booked > b0);
+    assert_close(booked, ceil_div(b0 * i1, i0), 1);
+}
+
+#[test]
+fn test_index_quotes_repay_without_error() {
+    for round_up in [false, true] {
+        let env = Env::default();
+        let (client, _t, token_admin, treasury, _g, lenders) =
+            setup_lenders(&env, 1, 10_000 * USDC);
+        let l = &lenders[0];
+        client.deposit(&(1_000 * USDC), l, l, l);
+        let principal = USDC / 10;
+        client.borrow(&treasury, &treasury, &principal);
+        let i0 = client.get_borrow_index();
+        for _ in 0..200 {
+            advance(&env, 20);
+            client.accrue();
+        }
+        let i1 = client.get_borrow_index();
+        let quote = if round_up {
+            ceil_div(principal * i1, i0)
+        } else {
+            principal * i1 / i0
+        };
+        token_admin.mint(&treasury, &USDC);
+        client.repay(&treasury, &quote);
+        let left = client.total_borrowed();
+        if round_up {
+            assert_eq!(left, 0);
+        } else {
+            assert!(left <= 2, "{left}");
+        }
+    }
+}
+
+#[test]
+fn test_per_loan_ceil_quotes_clear_the_debt() {
+    let env = Env::default();
+    let (client, _t, token_admin, treasury, _g, lenders) = setup_lenders(&env, 1, 100_000 * USDC);
+    let l = &lenders[0];
+    client.deposit(&(50_000 * USDC), l, l, l);
+    let mut loans = std::vec::Vec::new();
+    for i in 1..=5 {
+        let principal = i * 777 * USDC + 13;
+        loans.push((principal, client.get_borrow_index()));
+        client.borrow(&treasury, &treasury, &principal);
+        advance(&env, 9 * 86_400 + 17);
+    }
+    token_admin.mint(&treasury, &(50_000 * USDC));
+    for (principal, origin) in &loans {
+        let quote = ceil_div(principal * client.get_borrow_index(), *origin);
+        client.repay(&treasury, &quote);
+    }
+    assert_eq!(client.total_borrowed(), 0);
+}
+
+#[test]
+fn test_write_off_of_last_loan_clears_debt() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let l = &lenders[0];
+    client.deposit(&(10_000 * USDC), l, l, l);
+    let origin = client.get_borrow_index();
+    let borrower = Address::generate(&env);
+    client.borrow(&treasury, &borrower, &(1_234 * USDC));
+    advance(&env, 45 * 86_400);
+    client.write_off(&borrower, &(1_234 * USDC), &origin);
+    assert_eq!(client.total_borrowed(), 0);
+    let scaled: i128 = env.as_contract(&client.address, || {
+        env.storage().instance().get(&DataKey::ScaledDebt).unwrap()
+    });
+    assert_eq!(scaled, 0);
+}
+
+#[test]
+fn test_legacy_total_borrowed_seeds_scaled_debt() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 1, 10_000 * USDC);
+    let l = &lenders[0];
+    client.deposit(&(10_000 * USDC), l, l, l);
+    client.borrow(&treasury, &treasury, &(3_000 * USDC));
+    advance(&env, 30 * 86_400);
+    let debt = client.total_borrowed();
+    client.accrue();
+    let debt = client.total_borrowed().max(debt);
+
+    env.as_contract(&client.address, || {
+        env.storage().instance().remove(&DataKey::ScaledDebt);
+        env.storage().instance().set(&DataKey::TotalBorrowed, &debt);
+    });
+    assert_close(client.total_borrowed(), debt, 1);
+
+    advance(&env, 60);
+    client.accrue();
+    env.as_contract(&client.address, || {
+        assert!(env.storage().instance().has(&DataKey::ScaledDebt));
+        assert!(!env.storage().instance().has(&DataKey::TotalBorrowed));
+    });
+    assert!(client.total_borrowed() >= debt);
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Queue reserve
+// ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_small_request_reserves_only_its_value() {
+    let env = Env::default();
+    let (client, token_client, _ta, treasury, _g, lenders) = setup_lenders(&env, 2, 10_000 * USDC);
+    let (honest, small) = (&lenders[0], &lenders[1]);
+    client.deposit(&(5_000 * USDC), honest, honest, honest);
+    client.deposit(&(10 * USDC), small, small, small);
+    client.request_redeem(small, small, &client.balance(small));
+
+    assert_close(client.free_liquidity(), 5_000 * USDC, 1);
+    assert_close(client.max_withdraw(honest), 5_000 * USDC, 1);
+    client.redeem(&client.preview_withdraw(&USDC), honest, honest, honest);
+    client.withdraw(&USDC, honest, honest, honest);
+    client.borrow(&treasury, &treasury, &USDC);
+
+    let before = token_client.balance(small);
+    client.process_queue(&10);
+    assert_close(token_client.balance(small) - before, 10 * USDC, 2);
+    assert_eq!(client.queued_shares(), 0);
+}
+
+#[test]
+fn test_reserve_above_idle_refuses_exits_and_borrows() {
+    let env = Env::default();
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 2, 10_000 * USDC);
+    let (a, b) = (&lenders[0], &lenders[1]);
+    client.deposit(&(5_000 * USDC), a, a, a);
+    client.deposit(&(5_000 * USDC), b, b, b);
+    client.borrow(&treasury, &treasury, &(5_000 * USDC));
+    client.request_redeem(a, a, &client.balance(a));
+
+    let queued: soroban_sdk::Error = MicrovaultError::QueueNotEmpty.into();
+    assert_eq!(client.free_liquidity(), 0);
+    assert_eq!(client.max_withdraw(b), 0);
+    assert_eq!(
+        client.try_withdraw(&USDC, b, b, b).err().unwrap().unwrap(),
+        queued
+    );
+    assert_eq!(
+        client
+            .try_borrow(&treasury, &treasury, &USDC)
+            .err()
+            .unwrap()
+            .unwrap(),
+        MicrovaultError::QueueNotEmpty
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Storage lifetimes
+// ─────────────────────────────────────────────────────────────────────
+
+const DAY_LEDGERS: u32 = 17_280;
+
+fn testnet_like_ledger(env: &Env) {
+    env.ledger().with_mut(|l| {
+        l.timestamp = 1_800_000_000;
+        l.sequence_number = 5_000_000;
+        l.min_temp_entry_ttl = DAY_LEDGERS;
+        l.min_persistent_entry_ttl = 7 * DAY_LEDGERS;
+        l.max_entry_ttl = 180 * DAY_LEDGERS;
+    });
+}
+
+fn jump_days(env: &Env, days: u32) {
+    env.ledger().with_mut(|l| {
+        l.sequence_number += days * DAY_LEDGERS;
+        l.timestamp += days as u64 * 86_400;
+    });
+}
+
+fn persistent_ttl(env: &Env, contract: &Address, key: &DataKey) -> u32 {
+    use soroban_sdk::testutils::storage::Persistent as _;
+    env.as_contract(contract, || env.storage().persistent().get_ttl(key))
+}
+
+#[test]
+fn test_lock_entry_lives_for_the_whole_lock() {
+    let env = Env::default();
+    testnet_like_ledger(&env);
+    let (client, _t, _ta, _tr, _g, lenders) = setup_lenders(&env, 1, 100 * USDC);
+    let user = &lenders[0];
+    client.set_lock_period(&(90 * 86_400));
+    client.deposit(&(20 * USDC), user, user, user);
+    let ttl = persistent_ttl(
+        &env,
+        &client.address,
+        &DataKey::UserUnlockTime(user.clone()),
+    );
+    assert!(ttl >= 90 * DAY_LEDGERS);
+
+    client.set_lock_period(&(365 * 86_400));
+    client.deposit(&USDC, user, user, user);
+    let ttl = persistent_ttl(
+        &env,
+        &client.address,
+        &DataKey::UserUnlockTime(user.clone()),
+    );
+    assert!(ttl >= 180 * DAY_LEDGERS - 1);
+}
+
+#[test]
+fn test_queue_entry_lives_to_the_network_maximum() {
+    let env = Env::default();
+    testnet_like_ledger(&env);
+    let (client, _t, _ta, treasury, _g, lenders) = setup_lenders(&env, 2, 1_000 * USDC);
+    let (a, b) = (&lenders[0], &lenders[1]);
+    client.deposit(&(100 * USDC), a, a, a);
+    client.deposit(&(100 * USDC), b, b, b);
+    client.borrow(&treasury, &treasury, &(160 * USDC));
+    let id = client.request_redeem(a, a, &client.balance(a));
+    let ttl = persistent_ttl(&env, &client.address, &DataKey::QueueEntry(id));
+    assert!(ttl >= 180 * DAY_LEDGERS - 1);
+}
+
+#[test]
+fn test_archived_lock_still_locks() {
+    let env = Env::default();
+    testnet_like_ledger(&env);
+    let (client, _t, _ta, _tr, _g, lenders) = setup_lenders(&env, 1, 100 * USDC);
+    let user = &lenders[0];
+    client.set_lock_period(&(365 * 86_400));
+    client.deposit(&(20 * USDC), user, user, user);
+    jump_days(&env, 181);
+    let restored_ttl = persistent_ttl(
+        &env,
+        &client.address,
+        &DataKey::UserUnlockTime(user.clone()),
+    );
+    assert_eq!(restored_ttl, 7 * DAY_LEDGERS - 1);
+    env.deployer()
+        .extend_ttl(client.address.clone(), 170 * DAY_LEDGERS, 170 * DAY_LEDGERS);
+    env.as_contract(&client.address, || {
+        let key = stellar_tokens::fungible::FungibleStorageKey::Balance(user.clone());
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, 170 * DAY_LEDGERS, 170 * DAY_LEDGERS);
+    });
+    assert!(client.is_locked(user));
+    assert_eq!(
+        client
+            .try_redeem(&client.balance(user), user, user, user)
+            .err()
+            .unwrap()
+            .unwrap(),
+        soroban_sdk::Error::from_contract_error(MicrovaultError::SharesLocked as u32)
+    );
 }

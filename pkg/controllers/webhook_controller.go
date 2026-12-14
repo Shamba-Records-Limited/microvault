@@ -1,13 +1,15 @@
 package controllers
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
-	"log"
+	"log/slog"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/middleware"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/yellowcard"
 	"github.com/Shamba-Records-Limited/microvault/pkg/webhook"
 )
@@ -42,7 +44,7 @@ func NewWebhookController(eventHandler webhook.WebhookEventHandler, apiKey, secr
 // @Failure 401 {object} fiber.Error "Signature verification failed"
 // @Failure 500 {object} fiber.Error "Failed to process webhook"
 // @Router /api/v1/webhooks/yellowcard [post]
-func (ctrl *WebhookController) HandleYellowCardWebhook(c *fiber.Ctx) error {
+func (ctrl *WebhookController) HandleYellowCardWebhook(c fiber.Ctx) error {
 	// 1. Verify HMAC signature if the secret key is configured.
 	if ctrl.secretKey != "" {
 		signature := c.Get("X-YC-Signature")
@@ -55,19 +57,20 @@ func (ctrl *WebhookController) HandleYellowCardWebhook(c *fiber.Ctx) error {
 		expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
 
 		if !hmac.Equal([]byte(signature), []byte(expected)) {
-			log.Printf("yellowcard webhook: signature mismatch")
+			slog.ErrorContext(c.Context(), "yellowcard webhook: signature mismatch")
 			return fiber.NewError(fiber.StatusUnauthorized, "invalid webhook signature")
 		}
 	}
 
 	// 2. Parse the webhook event.
 	var event yellowcard.WebhookEvent
-	if err := c.BodyParser(&event); err != nil {
+	if err := c.Bind().Body(&event); err != nil {
+		middleware.NoteError(c, err)
 		return fiber.NewError(fiber.StatusBadRequest, "invalid webhook payload")
 	}
 
 	if ctrl.apiKey != "" && event.APIKey != ctrl.apiKey {
-		log.Printf("yellowcard webhook: unrecognised apiKey")
+		slog.InfoContext(c.Context(), "yellowcard webhook: unrecognised apiKey")
 		return fiber.NewError(fiber.StatusUnauthorized, "unrecognised apiKey")
 	}
 
@@ -77,15 +80,14 @@ func (ctrl *WebhookController) HandleYellowCardWebhook(c *fiber.Ctx) error {
 
 	// 3. Process the event asynchronously (return 200 quickly to YC).
 	if ctrl.eventHandler == nil {
-		log.Printf("yellowcard webhook: received event %s for payment %s but no event handler configured",
-			event.Event, event.PaymentID)
+		slog.InfoContext(c.Context(), "yellowcard webhook: no event handler configured", slog.String("event", event.Event), slog.String("payment_id", event.PaymentID))
 		return c.SendString("ok")
 	}
 
+	ctx := context.WithoutCancel(c.Context())
 	go func() {
-		if err := ctrl.eventHandler.ProcessYellowCardEvent(event); err != nil {
-			log.Printf("yellowcard webhook: failed to process event %s for payment %s: %v",
-				event.Event, event.PaymentID, err)
+		if err := ctrl.eventHandler.ProcessYellowCardEvent(ctx, event); err != nil {
+			slog.ErrorContext(ctx, "yellowcard webhook: failed to process event", slog.String("event", event.Event), slog.String("payment_id", event.PaymentID), slog.Any("error", err))
 		}
 	}()
 

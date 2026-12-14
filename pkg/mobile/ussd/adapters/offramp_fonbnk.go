@@ -9,7 +9,9 @@ import (
 	"github.com/samber/lo"
 	"github.com/samber/oops"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
+	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/fonbnk"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/offramp"
 	phoneutil "github.com/Shamba-Records-Limited/microvault/pkg/phone"
@@ -40,6 +42,7 @@ type FonbnkOffRampAdapter struct {
 	cryptoCode     string
 	treasuryPubkey string
 	channel        string
+	alerts         alerts.Service
 	logger         *slog.Logger
 }
 
@@ -55,6 +58,7 @@ type FonbnkOffRampConfig struct {
 	TreasuryAddress string
 
 	PaymentChannel string
+	Alerts         alerts.Service
 	Logger         *slog.Logger
 }
 
@@ -92,6 +96,7 @@ func NewFonbnkOffRampAdapter(cfg FonbnkOffRampConfig) (*FonbnkOffRampAdapter, er
 		cryptoCode:     cfg.CryptoCurrencyCode,
 		treasuryPubkey: cfg.TreasuryAddress,
 		channel:        channel,
+		alerts:         cfg.Alerts,
 		logger:         logger.With("component", "fonbnk_offramp"),
 	}, nil
 }
@@ -132,14 +137,14 @@ func (a *FonbnkOffRampAdapter) Initiate(ctx context.Context, req offramp.Request
 			Code(pkgErrors.CodeIncompleteResponse).Wrapf(err, "order carries no usable deposit target")
 	}
 
-	a.logger.Info("fonbnk order created",
+	a.logger.InfoContext(ctx, "fonbnk order created",
 		pkgErrors.AttrLoanID, req.LoanID,
 		pkgErrors.AttrOrderID, order.ID,
 		"status", order.Status,
 		"deposit_address", address,
 		"amount_stroops", req.AmountStroops)
 
-	txHash, err := a.treasury.SendUSDC(ctx, address, memo, req.AmountStroops)
+	txHash, err := a.treasury.SendUSDC(ctx, address, offramp.TextMemo(memo), req.AmountStroops)
 	if err != nil {
 		// No funds moved, so the order is dead weight. Cancelling keeps
 		// Fonbnk's dashboard honest but must not mask the send failure.
@@ -240,18 +245,16 @@ func (a *FonbnkOffRampAdapter) confirm(ctx context.Context, orderID, loanID, txH
 	if err == nil {
 		return true
 	}
-	a.logger.Error("CRITICAL: USDC sent to fonbnk but the deposit could not be confirmed",
-		pkgErrors.AttrLoanID, loanID,
-		pkgErrors.AttrOrderID, orderID,
-		pkgErrors.AttrTxHash, txHash,
-		"error", err)
+	alerts.Raise(logging.WithLoan(ctx, loanID, ""), a.alerts, a.logger, "Fonbnk deposit not confirmed",
+		fmt.Sprintf("USDC sent to Fonbnk (order %s, tx %s) but the deposit confirmation failed: %v. "+
+			"Fonbnk detects incoming payments on its own; check the order settles.", orderID, txHash, err))
 	return false
 }
 
 // cancelQuietly releases an order no funds were sent against.
 func (a *FonbnkOffRampAdapter) cancelQuietly(ctx context.Context, orderID, loanID string) {
 	if _, err := a.client.CancelOrder(ctx, orderID); err != nil {
-		a.logger.Warn("could not cancel the unfunded fonbnk order",
+		a.logger.WarnContext(ctx, "could not cancel the unfunded fonbnk order",
 			pkgErrors.AttrLoanID, loanID, pkgErrors.AttrOrderID, orderID, "error", err)
 	}
 }

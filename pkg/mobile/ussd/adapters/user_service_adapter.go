@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"log/slog"
 	"time"
 
@@ -14,6 +13,8 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/account"
+	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
+	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
 	"github.com/Shamba-Records-Limited/microvault/pkg/mobile/ussd"
 	"github.com/Shamba-Records-Limited/microvault/pkg/models"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar"
@@ -25,10 +26,9 @@ import (
 )
 
 const (
-	// Stellar BIP44 coin type is 148
-	// BIP44 path: m/44'/148'/account_index'/0'/0'
-	purposeIndex = 44 + 0x80000000  // 44' (hardened)
-	coinIndex    = 148 + 0x80000000 // 148' (hardened) - Stellar
+	purposeIndex    = 44 + 0x80000000  // 44' (hardened)
+	coinIndex       = 148 + 0x80000000 // 148' (hardened) - Stellar
+	maxAccountIndex = 1<<31 - 1
 )
 
 // WalletConfig contains configuration for HD wallet derivation and Stellar account creation
@@ -45,9 +45,7 @@ type WalletConfig struct {
 
 // AlertService escalates conditions that need a human. Optional — a nil
 // service degrades to logging.
-type AlertService interface {
-	AlertOps(subject, message string) error
-}
+type AlertService = alerts.Service
 
 // userAdapterErr starts an error builder for registration and child-account
 // work. Derived key material is never an attribute — only addresses and
@@ -95,7 +93,6 @@ func NewUserServiceAdapter(
 	// Note: BIP32 expects a seed, we'll use the Stellar seed bytes as entropy
 	masterKey, err := bip32.NewMasterKey([]byte(treasurySeed))
 	if err != nil {
-		log.Println("Error creating master key:", err)
 		return nil, userAdapterErr("new").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not create the master key")
 	}
 
@@ -120,14 +117,8 @@ func NewUserServiceAdapter(
 
 // alertOps escalates to the ops team, falling back to a log line when no alert
 // service is wired.
-func (a *UserServiceAdapter) alertOps(subject, message string) {
-	if a.alerts == nil {
-		a.logger.Error("ops alert", "subject", subject, "message", message)
-		return
-	}
-	if err := a.alerts.AlertOps(subject, message); err != nil {
-		a.logger.Error("failed to send ops alert", "subject", subject, "error", err)
-	}
+func (a *UserServiceAdapter) alertOps(ctx context.Context, subject, message string) {
+	alerts.Raise(ctx, a.alerts, a.logger, subject, message)
 }
 
 // GetUserWithAccounts retrieves a user and their accounts by ID or phone number
@@ -194,6 +185,9 @@ func (a *UserServiceAdapter) GetUserWithAccounts(ctx context.Context, userIDOrPh
 	// Get user's account
 	accountResp, err := a.accountService.GetByUserID(ctx, userResp.ID)
 	if err != nil {
+		if !errors.Is(err, account.ErrAccountNotFound) {
+			a.logger.ErrorContext(ctx, "could not load the user's account", slog.String("user_id", userResp.ID), slog.Any("error", err))
+		}
 		return userMap, []any{}, nil
 	}
 
@@ -241,15 +235,17 @@ func (a *UserServiceAdapter) buildSponsoredAccountReq(childKP *keypair.Full) ste
 // proceed without it. Idempotent and safe to call before each disbursement;
 // returns an error only when the account is absent and cannot be created.
 func (a *UserServiceAdapter) EnsureOnChainAccount(ctx context.Context, accountIndex int, address string) error {
+	if err := a.refuseConflict(ctx, address); err != nil {
+		return err
+	}
+
 	exists, err := a.stellarService.AccountExists(ctx, address)
 	if err != nil {
-		return userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).Code(pkgErrors.CodeTransportFailed).Wrapf(err, "could not check whether the account exists on-chain")
+		return userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).Code(pkgErrors.CodeTransportFailed).
+			Wrapf(fmt.Errorf("%w: %w", account.ErrChainCheckUnavailable, err), "could not check whether the account exists on-chain")
 	}
 	if exists {
-		// Settles rows left pending by a dropped goroutine, marked failed by an
-		// earlier attempt, or unknown because they predate the column.
-		a.confirmChainStatus(ctx, address)
-		return nil
+		return a.adoptExisting(ctx, address)
 	}
 
 	childKP, err := a.deriveChildKeypair(accountIndex)
@@ -262,7 +258,7 @@ func (a *UserServiceAdapter) EnsureOnChainAccount(ctx context.Context, accountIn
 			With("stored_address", address).
 			With(pkgErrors.AttrAccountIndex, accountIndex).
 			Code(pkgErrors.CodeInvalidAddress).
-			Errorf("derived address does not match the stored one, which means the seed or index is wrong")
+			Wrapf(account.ErrDerivedAddressMismatch, "the seed or index is wrong")
 	}
 
 	if err := a.stellarService.CreateSponsoredAccount(ctx, a.buildSponsoredAccountReq(childKP)); err != nil {
@@ -275,9 +271,60 @@ func (a *UserServiceAdapter) EnsureOnChainAccount(ctx context.Context, accountIn
 		return userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).Code(pkgErrors.CodeSubmitFailed).Wrapf(err, "could not create the on-chain account")
 	}
 	a.confirmChainStatus(ctx, address)
-	a.logger.Info("created missing on-chain account",
+	a.logger.InfoContext(ctx, "created missing on-chain account",
 		"address", address, "account_index", accountIndex)
 	return nil
+}
+
+// refuseConflict fails closed: an address whose derivation index was reused
+// exists on-chain but belongs to another account, so the existence check
+// below would wrongly confirm it. A failed lookup refuses too, since lending
+// against an unchecked account is worse than cancelling one loan.
+func (a *UserServiceAdapter) refuseConflict(ctx context.Context, address string) error {
+	if a.accountService == nil {
+		return nil
+	}
+	acct, err := a.accountService.GetByPublicKey(ctx, address)
+	if err != nil {
+		return userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).
+			Code(pkgErrors.CodeAccountLoadFailed).
+			Wrapf(fmt.Errorf("%w: %w", account.ErrChainCheckUnavailable, err), "could not load the account to check for a derivation conflict")
+	}
+	if acct.ChainStatus == models.ChainStatusConflict {
+		return userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).
+			Code(pkgErrors.CodeDerivationIndexReused).
+			Hint("Re-issue this account at a fresh index; the address belongs to another account.").
+			Wrap(account.ErrDerivationConflict)
+	}
+	return nil
+}
+
+// adoptExisting confirms an already-existing address for confirmed, pending
+// and pre-tracking rows. A failed row means our creation was rejected, so an
+// account at its address is someone else's: it is flagged conflict and refused.
+func (a *UserServiceAdapter) adoptExisting(ctx context.Context, address string) error {
+	if a.accountService == nil {
+		return nil
+	}
+	acct, err := a.accountService.GetByPublicKey(ctx, address)
+	if err != nil {
+		return userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).
+			Code(pkgErrors.CodeAccountLoadFailed).
+			Wrapf(fmt.Errorf("%w: %w", account.ErrChainCheckUnavailable, err), "could not load the account to check ownership")
+	}
+	switch acct.ChainStatus {
+	case models.ChainStatusConfirmed:
+		return nil
+	case models.ChainStatusPending, models.ChainStatusUnknown:
+		a.setChainStatus(ctx, acct.ID, models.ChainStatusConfirmed)
+		return nil
+	}
+	a.setChainStatus(ctx, acct.ID, models.ChainStatusConflict)
+	return userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).
+		With("chain_status", acct.ChainStatus).
+		Code(pkgErrors.CodeDerivationIndexReused).
+		Hint("Our creation of this address failed yet it exists on-chain; verify ownership or re-issue at a fresh index.").
+		Wrap(account.ErrDerivationConflict)
 }
 
 // confirmChainStatus marks the account behind address as present on-chain. Best
@@ -289,22 +336,23 @@ func (a *UserServiceAdapter) confirmChainStatus(ctx context.Context, address str
 	}
 	acct, err := a.accountService.GetByPublicKey(ctx, address)
 	if err != nil {
-		a.logger.Warn("could not resolve account to confirm chain status",
+		a.logger.WarnContext(ctx, "could not resolve account to confirm chain status",
 			"address", address, "error", err)
 		return
 	}
-	if acct.ChainStatus == models.ChainStatusConfirmed {
+	if acct.ChainStatus == models.ChainStatusConfirmed || acct.ChainStatus == models.ChainStatusConflict {
 		return
 	}
 	a.setChainStatus(ctx, acct.ID, models.ChainStatusConfirmed)
 }
 
 // createSponsoredAccountAsync submits the child account's sponsored-creation
-// transaction off the USSD request path. It uses a background context so it
-// outlives the USSD turn, retries transient failures, and records the outcome
-// on accounts.chain_status so a failure is queryable rather than log-only.
-func (a *UserServiceAdapter) createSponsoredAccountAsync(userID, accountID string, req stellar.CreateAccountRequest) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+// transaction off the USSD request path. It is detached from the turn's
+// cancellation so it outlives it, retries transient failures, and records the
+// outcome on accounts.chain_status so a failure is queryable rather than
+// log-only.
+func (a *UserServiceAdapter) createSponsoredAccountAsync(ctx context.Context, userID, accountID string, req stellar.CreateAccountRequest) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
 
 	address := req.ChildKeypair.Address()
@@ -315,17 +363,17 @@ func (a *UserServiceAdapter) createSponsoredAccountAsync(userID, accountID strin
 	// can no longer sign for itself — and treating it as success would hand the
 	// borrower an account they do not control. Stop before submitting.
 	if exists, existsErr := a.stellarService.AccountExists(ctx, address); existsErr != nil {
-		a.logger.Warn("could not check whether the derived account already exists",
+		a.logger.WarnContext(ctx, "could not check whether the derived account already exists",
 			"user_id", userID, "account_id", accountID, "address", address, "error", existsErr)
 	} else if exists {
-		a.setChainStatus(ctx, accountID, models.ChainStatusFailed)
-		a.logger.Error("derivation index reused — derived account already exists on-chain",
+		a.setChainStatus(ctx, accountID, models.ChainStatusConflict)
+		a.logger.ErrorContext(ctx, "derivation index reused — derived account already exists on-chain",
 			"user_id", userID, "account_id", accountID, "address", address,
 			"error_code", pkgErrors.CodeDerivationIndexReused)
-		a.alertOps("Stellar derivation index reused",
+		a.alertOps(logging.With(ctx, slog.String(alerts.AttrAccount, accountID), slog.String(pkgErrors.AttrUserID, userID)), "Stellar derivation index reused",
 			fmt.Sprintf("User %s account %s derived %s, which already exists on-chain. "+
 				"account_index_seq has been rewound: two users now derive one keypair. "+
-				"Do not retry — re-arm STELLAR_ACCOUNT_INDEX_BASE above the on-chain "+
+				"Do not retry — re-arm ACCOUNT_INDEX_BASE above the on-chain "+
 				"high-water mark and re-issue this account.", userID, accountID, address))
 		return
 	}
@@ -335,18 +383,18 @@ func (a *UserServiceAdapter) createSponsoredAccountAsync(userID, accountID strin
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if err = a.stellarService.CreateSponsoredAccount(ctx, req); err == nil {
 			a.setChainStatus(ctx, accountID, models.ChainStatusConfirmed)
-			a.logger.Info("sponsored Stellar account created",
+			a.logger.InfoContext(ctx, "sponsored Stellar account created",
 				"user_id", userID, "account_id", accountID, "address", address)
 			return
 		}
-		a.logger.Warn("sponsored account creation attempt failed",
+		a.logger.WarnContext(ctx, "sponsored account creation attempt failed",
 			"user_id", userID, "account_id", accountID, "address", address,
 			"attempt", attempt, "attempts", attempts, "error", err)
 
 		// Bad signatures and failed operations are properties of the
 		// transaction, not the network: the next attempt builds the same one.
 		if errors.Is(err, stellar.ErrTransactionRejectedPermanent) {
-			a.logger.Error("rejection is permanent — abandoning retries",
+			a.logger.ErrorContext(ctx, "rejection is permanent — abandoning retries",
 				"user_id", userID, "account_id", accountID, "address", address, "error", err)
 			break
 		}
@@ -355,12 +403,16 @@ func (a *UserServiceAdapter) createSponsoredAccountAsync(userID, accountID strin
 		}
 	}
 
+	if acct, getErr := a.accountService.GetByPublicKey(ctx, address); getErr == nil && acct != nil && acct.ChainStatus == models.ChainStatusConfirmed {
+		return
+	}
+
 	// Marked before alerting: the durable record is what a reconciler reads,
 	// and it must survive whether or not the alert is delivered.
 	a.setChainStatus(ctx, accountID, models.ChainStatusFailed)
-	a.logger.Error("sponsored account creation permanently failed — needs reconciliation",
+	a.logger.ErrorContext(ctx, "sponsored account creation permanently failed — needs reconciliation",
 		"user_id", userID, "account_id", accountID, "address", address, "error", err)
-	a.alertOps("Stellar account creation failed",
+	a.alertOps(ctx, "Stellar account creation failed",
 		fmt.Sprintf("User %s account %s (%s) has no on-chain account after %d attempts: %v. "+
 			"chain_status=failed; lending is blocked until it is healed.",
 			userID, accountID, address, attempts, err))
@@ -383,11 +435,11 @@ func (a *UserServiceAdapter) setChainStatus(ctx context.Context, accountID, stat
 	}
 	if ctx.Err() != nil {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 	}
 	if err := a.accountService.UpdateChainStatus(ctx, accountID, status); err != nil {
-		a.logger.Error("failed to record account chain status",
+		a.logger.ErrorContext(ctx, "failed to record account chain status",
 			"account_id", accountID, "chain_status", status, "error", err)
 	}
 }
@@ -452,12 +504,12 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 		networkInfo, err := a.networkMapper.MapMobileNetworkCode(req.NetworkCode)
 		if err != nil {
 			if a.logger != nil {
-				a.logger.Warn("failed to map mobile network code",
+				a.logger.WarnContext(ctx, "failed to map mobile network code",
 					slog.String("mobile_network_code", req.NetworkCode),
 					slog.String("error", err.Error()),
 				)
 			} else {
-				log.Printf("failed to map mobile network code %s: %v", req.NetworkCode, err)
+				a.logger.ErrorContext(ctx, "failed to map mobile network code", slog.String("network_code", req.NetworkCode), slog.Any("error", err))
 			}
 		} else {
 			momoNetworkCode = networkInfo.MomoNetworkCode
@@ -466,7 +518,7 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 			countryCode = networkInfo.Country
 
 			if a.logger != nil {
-				a.logger.Info("mapped mobile network code",
+				a.logger.InfoContext(ctx, "mapped mobile network code",
 					slog.String("at_network_code", req.NetworkCode),
 					slog.String("momo_network_code", networkInfo.MomoNetworkCode),
 					slog.String("momo_network_name", networkInfo.MomoNetworkName),
@@ -517,7 +569,7 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 	defer func() {
 		if r := recover(); r != nil {
 			tx.Rollback()
-			log.Printf("Panic during user registration, rolled back transaction: %v", r)
+			a.logger.ErrorContext(ctx, "Panic during user registration, rolled back transaction", slog.Any("r", r))
 		}
 	}()
 
@@ -525,7 +577,6 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 	userResp, err := a.userService.CreateWithTx(ctx, tx, createReq)
 	if err != nil {
 		tx.Rollback()
-		log.Printf("Failed to create user in transaction: %v", err)
 		return nil, nil, userAdapterErr("register").Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not create the user")
 	}
 
@@ -534,16 +585,14 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 	accountIndex, err := a.accountService.GetNextAccountIndexWithTx(ctx, tx)
 	if err != nil {
 		tx.Rollback()
-		log.Printf("Failed to get next account index: %v", err)
 		return nil, nil, userAdapterErr("register").Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not reserve the next account index")
 	}
-	log.Printf("Assigned global account index %d for user %s", accountIndex, userResp.ID)
+	a.logger.InfoContext(ctx, "assigned global account index", slog.Int("account_index", accountIndex), slog.String("user_id", userResp.ID))
 
 	// Derive child keypair using BIP44
 	childKP, err := a.deriveChildKeypair(accountIndex)
 	if err != nil {
 		tx.Rollback()
-		log.Printf("Failed to derive child keypair: %v", err)
 		return nil, nil, userAdapterErr("register").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not derive the child keypair")
 	}
 
@@ -562,22 +611,19 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 	})
 	if err != nil {
 		tx.Rollback()
-		log.Printf("Failed to create account record for user %s: %v", userResp.ID, err)
-		return nil, nil, userAdapterErr("register").Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not create the account record")
+		return nil, nil, userAdapterErr("register").With(pkgErrors.AttrUserID, userResp.ID).Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not create the account record")
 	}
 
 	// COMMIT TRANSACTION - user + account row created atomically
 	if err := tx.Commit().Error; err != nil {
-		log.Printf("Failed to commit transaction for user %s: %v", userResp.ID, err)
-		return nil, nil, userAdapterErr("register").Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not commit the registration transaction")
+		return nil, nil, userAdapterErr("register").With(pkgErrors.AttrUserID, userResp.ID).Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not commit the registration transaction")
 	}
 
 	// Submit the on-chain sponsored-account creation off the USSD request path
 	// so the turn returns immediately and the gateway session survives.
-	go a.createSponsoredAccountAsync(userResp.ID, accountResp.ID, stellarReq)
+	go a.createSponsoredAccountAsync(ctx, userResp.ID, accountResp.ID, stellarReq)
 
-	log.Printf("Registered user %s with account %s (BIP44 index: %d); on-chain creation dispatched",
-		userResp.ID, childKP.Address(), accountIndex)
+	a.logger.InfoContext(ctx, "registered user, on-chain creation dispatched", slog.String("user_id", userResp.ID), slog.String("address", childKP.Address()), slog.Int("account_index", accountIndex))
 
 	// Convert UserResponse to map
 	userMap := map[string]any{
@@ -612,40 +658,45 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 	return userMap, []any{accountMap}, nil
 }
 
+// DeriveChildAddress returns the address derived from accountIndex, so an
+// operator tool can compare it with the stored one without the private key.
+func (a *UserServiceAdapter) DeriveChildAddress(accountIndex int) (string, error) {
+	kp, err := a.deriveChildKeypair(accountIndex)
+	if err != nil {
+		return "", err
+	}
+	return kp.Address(), nil
+}
+
 // deriveChildKeypair derives a child keypair using BIP44 path: m/44'/148'/accountIndex'
 func (a *UserServiceAdapter) deriveChildKeypair(accountIndex int) (*keypair.Full, error) {
-	// BIP44 path for Stellar: m/44'/148'/accountIndex'/0'/0'
-	// All indices are hardened (') for security
+	errb := userAdapterErr("derive_keypair").With(pkgErrors.AttrAccountIndex, accountIndex).Code(pkgErrors.CodeBuildFailed)
 
-	// Derive: m/44'
+	if accountIndex < 0 || accountIndex > maxAccountIndex {
+		return nil, errb.Errorf("account index out of the hardened range")
+	}
+
 	purpose, err := a.walletConfig.MasterKey.NewChildKey(purposeIndex)
 	if err != nil {
-		return nil, userAdapterErr("derive_keypair").With("bip44_level", "purpose").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not derive a BIP44 level")
+		return nil, errb.With("bip44_level", "purpose").Wrapf(err, "could not derive a BIP44 level")
 	}
 
-	// Derive: m/44'/148'
 	coinType, err := purpose.NewChildKey(coinIndex)
 	if err != nil {
-		return nil, userAdapterErr("derive_keypair").With("bip44_level", "coin_type").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not derive a BIP44 level")
+		return nil, errb.With("bip44_level", "coin_type").Wrapf(err, "could not derive a BIP44 level")
 	}
 
-	// Derive: m/44'/148'/accountIndex'
-	accountKey, err := coinType.NewChildKey(uint32(accountIndex) + 0x80000000) // hardened
+	accountKey, err := coinType.NewChildKey(uint32(accountIndex) + bip32.FirstHardenedChild)
 	if err != nil {
-		return nil, userAdapterErr("derive_keypair").With("bip44_level", "account").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not derive a BIP44 level")
+		return nil, errb.With("bip44_level", "account").Wrapf(err, "could not derive a BIP44 level")
 	}
 
-	// Get the private key bytes (32 bytes)
-	privateKeyBytes := accountKey.Key
-
-	// Convert to [32]byte array for Stellar SDK
-	var seed32 [32]byte
-	copy(seed32[:], privateKeyBytes)
-
-	// Create Stellar keypair from derived seed
-	childKP, err := keypair.FromRawSeed(seed32)
+	if len(accountKey.Key) != 32 {
+		return nil, errb.With("key_len", len(accountKey.Key)).Errorf("derived key is not 32 bytes")
+	}
+	childKP, err := keypair.FromRawSeed([32]byte(accountKey.Key))
 	if err != nil {
-		return nil, userAdapterErr("derive_keypair").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not build a Stellar keypair from the derived seed")
+		return nil, errb.Wrapf(err, "could not build a Stellar keypair from the derived seed")
 	}
 
 	return childKP, nil

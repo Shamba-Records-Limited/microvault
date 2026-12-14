@@ -110,6 +110,65 @@ const docTemplate = `{
                 }
             }
         },
+        "/api/v1/callbacks/airtel/{slug}/collection": {
+            "post": {
+                "description": "Record an Airtel Money collection notification as an observation for the poller to confirm",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Airtel"
+                ],
+                "summary": "Record an Airtel collection callback",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Callback slug",
+                        "name": "slug",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Collection status notification",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/github_com_Shamba-Records-Limited_microvault_pkg_payment_airtel.Callback"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Recorded",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "Undecodable callback",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    },
+                    "403": {
+                        "description": "Source not permitted, or the hash did not verify",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to record the observation",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    }
+                }
+            }
+        },
         "/api/v1/callbacks/daraja/{slug}/c2b/confirmation": {
             "post": {
                 "description": "Record a settled C2B payment as an observation for the poller to confirm",
@@ -539,7 +598,7 @@ const docTemplate = `{
         },
         "/api/v1/mobile/sms/{provider}/delivery": {
             "post": {
-                "description": "Handle incoming SMS delivery report callbacks from Africa's Talking",
+                "description": "Handle incoming SMS delivery report callbacks (form-encoded from Africa's Talking, JSON from Mobile Sasa)",
                 "consumes": [
                     "application/x-www-form-urlencoded"
                 ],
@@ -551,6 +610,20 @@ const docTemplate = `{
                 ],
                 "summary": "Process SMS Delivery Report",
                 "parameters": [
+                    {
+                        "type": "string",
+                        "description": "SMS provider name (e.g. africastalking)",
+                        "name": "provider",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Shared callback token",
+                        "name": "token",
+                        "in": "query",
+                        "required": true
+                    },
                     {
                         "type": "string",
                         "description": "AT message ID",
@@ -596,6 +669,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/fiber.Error"
                         }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "string"
+                        }
                     }
                 }
             }
@@ -616,9 +695,16 @@ const docTemplate = `{
                 "parameters": [
                     {
                         "type": "string",
-                        "description": "USSD provider name (e.g. africastalking)",
+                        "description": "USSD provider name (africastalking or mobilesasa)",
                         "name": "provider",
                         "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Shared callback token",
+                        "name": "token",
+                        "in": "query",
                         "required": true
                     },
                     {
@@ -662,10 +748,235 @@ const docTemplate = `{
                             "type": "string"
                         }
                     },
+                    "401": {
+                        "description": "END Unauthorized",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
                     "500": {
                         "description": "END An error occurred. Please try again.",
                         "schema": {
                             "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/webhooks/chipper": {
+            "post": {
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "text/plain"
+                ],
+                "tags": [
+                    "Webhooks"
+                ],
+                "summary": "Process Chipper Webhook",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Delivery id",
+                        "name": "webhook-id",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Unix timestamp",
+                        "name": "webhook-timestamp",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "v1 HMAC-SHA256 signature",
+                        "name": "webhook-signature",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "ok",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid webhook payload",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    },
+                    "401": {
+                        "description": "Signature verification failed",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    },
+                    "503": {
+                        "description": "Webhook verification not configured",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/webhooks/didit": {
+            "post": {
+                "description": "Receive Didit verification status and data webhooks",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Webhooks"
+                ],
+                "summary": "Process Didit Webhook",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "HMAC-SHA256 over the canonical JSON body",
+                        "name": "X-Signature-V2",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Unix seconds when Didit sent the webhook",
+                        "name": "X-Timestamp",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "ok",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "401": {
+                        "description": "Signature verification failed",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to record the webhook",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    },
+                    "503": {
+                        "description": "Didit webhooks are not configured",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/webhooks/fonbnk": {
+            "post": {
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "text/plain"
+                ],
+                "tags": [
+                    "Webhooks"
+                ],
+                "summary": "Process Fonbnk Webhook",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Webhook signature",
+                        "name": "x-signature",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "ok",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "401": {
+                        "description": "Signature verification failed",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    },
+                    "503": {
+                        "description": "Webhook verification not configured",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/webhooks/merkle": {
+            "post": {
+                "description": "Receive Merkle Science Compass risk and alert notifications",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Webhooks"
+                ],
+                "summary": "Process Merkle Science Webhook",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Webhook secret configured in Compass",
+                        "name": "X-WEBHOOK-KEY",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "ok",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "Body is not JSON",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    },
+                    "401": {
+                        "description": "Webhook key mismatch",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to record the webhook",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
+                    },
+                    "503": {
+                        "description": "Merkle Science webhooks are not configured",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
                         }
                     }
                 }
@@ -794,6 +1105,32 @@ const docTemplate = `{
                 },
                 "message": {
                     "type": "string"
+                }
+            }
+        },
+        "github_com_Shamba-Records-Limited_microvault_pkg_payment_airtel.Callback": {
+            "type": "object",
+            "properties": {
+                "hash": {
+                    "description": "Hash is present when callback authentication is enabled in Application\nSettings. Empty means either that it is disabled or that someone who is\nnot Airtel posted this.",
+                    "type": "string"
+                },
+                "transaction": {
+                    "type": "object",
+                    "properties": {
+                        "airtel_money_id": {
+                            "type": "string"
+                        },
+                        "id": {
+                            "type": "string"
+                        },
+                        "message": {
+                            "type": "string"
+                        },
+                        "status_code": {
+                            "type": "string"
+                        }
+                    }
                 }
             }
         },
@@ -1155,6 +1492,10 @@ const docTemplate = `{
                     "description": "LnInvoice is the Lightning invoice, present only for Lightning settlements.",
                     "type": "string"
                 },
+                "refundAddress": {
+                    "description": "RefundAddress is where YellowCard returns the crypto of a failed direct\nsettlement. Without it YellowCard refunds nothing automatically.",
+                    "type": "string"
+                },
                 "walletAddress": {
                     "description": "WalletAddress is the crypto address funds were sent to or received from.",
                     "type": "string"
@@ -1182,9 +1523,9 @@ const docTemplate = `{
                     "example": "PAYMENT.COMPLETE"
                 },
                 "executedAt": {
-                    "description": "ExecutedAt is the Unix timestamp (seconds) at which this event occurred.",
-                    "type": "integer",
-                    "example": 1735689600
+                    "description": "ExecutedAt is when the event occurred. YellowCard documents an ISO 8601\nstring; Unix seconds are accepted too.",
+                    "type": "string",
+                    "example": "2026-02-20T14:25:30.459Z"
                 },
                 "id": {
                     "description": "PaymentID is YellowCard's own identifier for the payment.",

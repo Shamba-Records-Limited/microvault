@@ -6,6 +6,12 @@ import (
 	"log/slog"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
+	"github.com/Shamba-Records-Limited/microvault/pkg/pglock"
+	"github.com/Shamba-Records-Limited/microvault/pkg/telemetry"
+
 	"github.com/samber/lo"
 	"github.com/samber/oops"
 
@@ -77,6 +83,8 @@ type Runner[T any] struct {
 	driver    Driver[T]
 	logger    *slog.Logger
 	db        *sql.DB
+	loanID    func(T) string
+	loanRef   func(T) string
 }
 
 // RunnerDeps are the collaborators and settings a Runner needs. Logger and DB
@@ -99,6 +107,15 @@ type RunnerDeps[T any] struct {
 	// poll's doc comment — and is what every existing runner construction
 	// site keeps doing unless it opts in.
 	DB *sql.DB
+
+	// LoanID names the loan a record belongs to. When set, each record is
+	// driven under its own root span and a context carrying loan_id, so its
+	// trace and log lines are findable by loan. Optional.
+	LoanID func(T) string
+
+	// LoanReference names the loan's human-facing reference, attached beside
+	// loan_id so ops alerts can show it. Optional.
+	LoanReference func(T) string
 }
 
 // NewRunner pairs a fetcher and a driver on one cadence.
@@ -118,6 +135,8 @@ func NewRunner[T any](deps RunnerDeps[T]) *Runner[T] {
 		driver:    driver,
 		logger:    logger.With(pkgErrors.AttrDirection, direction),
 		db:        deps.DB,
+		loanID:    deps.LoanID,
+		loanRef:   deps.LoanReference,
 	}
 }
 
@@ -126,7 +145,7 @@ func (r *Runner[T]) Start(ctx context.Context) {
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
 
-	r.logger.Info("starting", "interval", r.interval, "max_batch", r.maxBatch)
+	r.logger.InfoContext(ctx, "starting", "interval", r.interval, "max_batch", r.maxBatch)
 
 	// Run once immediately for boot-time resume so we don't wait one full
 	// interval before catching up on records that moved during downtime.
@@ -135,7 +154,7 @@ func (r *Runner[T]) Start(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			r.logger.Info("shutting down")
+			r.logger.InfoContext(ctx, "shutting down")
 			return
 		case <-ticker.C:
 			r.poll(ctx)
@@ -143,71 +162,56 @@ func (r *Runner[T]) Start(ctx context.Context) {
 	}
 }
 
-// poll runs a single cycle, gated on the advisory lock when r.db is set.
-//
-// No multi-replica deployment exists today — every runner in this package
-// runs as a goroutine inside a single process. This is prophylactic: pinning
-// to one replica has already been the documented rule, and a session-scoped
-// pg_try_advisory_lock through a pooled connection would be worse than no
-// lock at all (a tick can land on a different pooled connection each time,
-// so it never truly serializes, or it leaks a lock nothing releases). The
-// transaction-scoped form auto-releases at commit or rollback and needs no
-// connection pinning, so it costs nothing to have ready before it's needed.
+// poll runs a single cycle, gated on a transaction-scoped advisory lock
+// keyed by direction when r.db is set, so a second process running the same
+// runner skips the tick instead of racing it.
 func (r *Runner[T]) poll(ctx context.Context) {
 	if r.db == nil {
 		r.runOnce(ctx)
 		return
 	}
-
-	tx, err := r.db.BeginTx(ctx, nil)
+	ran, err := pglock.TryXact(ctx, r.db, r.direction, r.runOnce)
 	if err != nil {
-		r.logger.Error("could not open advisory-lock transaction", "error", err)
+		r.logger.ErrorContext(ctx, "advisory lock check failed", "error", err)
 		return
 	}
-	// Nothing here is meant to be committed — this transaction exists only to
-	// scope the lock's lifetime to runOnce, so it is always rolled back.
-	defer func() { _ = tx.Rollback() }()
-
-	var acquired bool
-	if err := tx.QueryRowContext(ctx, "SELECT pg_try_advisory_xact_lock(hashtext($1))", r.direction).Scan(&acquired); err != nil {
-		r.logger.Error("advisory lock check failed", "error", err)
-		return
+	if !ran {
+		r.logger.DebugContext(ctx, "skipping tick, another process holds the lock")
 	}
-	if !acquired {
-		r.logger.Debug("skipping tick, another replica holds the lock")
-		return
-	}
-	r.runOnce(ctx)
 }
 
 // runOnce fetches a batch and drives each record in it.
 func (r *Runner[T]) runOnce(ctx context.Context) {
 	recs, err := r.fetcher.Fetch(ctx, r.maxBatch)
 	if err != nil {
-		r.logger.Error("failed to fetch active loans", "error", err)
+		r.logger.ErrorContext(ctx, "failed to fetch active loans", "error", err)
 		return
 	}
 	if len(recs) == 0 {
 		return
 	}
-	r.logger.Info("polling tick", "active_loans", len(recs))
+	r.logger.InfoContext(ctx, "polling tick", "active_loans", len(recs))
 
 	for _, rec := range recs {
 		if ctx.Err() != nil {
 			return
 		}
-		r.driver.Drive(ctx, rec)
+		r.drive(ctx, rec)
 	}
 }
 
-// alertOps sends an ops alert, degrading to a log line when no AlertService is
-// configured. Shared by both directions; alerts is optional everywhere.
-func alertOps(alerts AlertService, logger *slog.Logger, subject, message string) {
-	if alerts == nil {
-		logger.Warn("ops alert", "subject", subject, "message", message)
-		return
+func (r *Runner[T]) drive(ctx context.Context, rec T) {
+	attrs := []attribute.KeyValue{attribute.String(pkgErrors.AttrDirection, r.direction)}
+	if r.loanID != nil {
+		id := r.loanID(rec)
+		attrs = append(attrs, attribute.String(pkgErrors.AttrLoanID, id))
+		var ref string
+		if r.loanRef != nil {
+			ref = r.loanRef(rec)
+		}
+		ctx = logging.WithLoan(ctx, id, ref)
 	}
-	if err := alerts.AlertOps(subject, message); err != nil {
-		logger.Warn("failed to send ops alert", "subject", subject, "error", err)
-	}
+	ctx, span := telemetry.StartRoot(ctx, r.direction+".drive", attrs...)
+	defer span.End()
+	r.driver.Drive(ctx, rec)
 }

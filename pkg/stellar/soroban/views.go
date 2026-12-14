@@ -2,6 +2,7 @@ package soroban
 
 import (
 	"context"
+	"time"
 
 	"github.com/samber/oops"
 	"github.com/stellar/go-stellar-sdk/keypair"
@@ -105,6 +106,16 @@ func (s *service) GetAvailableLiquidity(ctx context.Context) (int64, error) {
 	return scValToI128(result)
 }
 
+// GetFreeLiquidity returns idle USDC not reserved for queued redemptions,
+// the most an instant exit or a borrow can draw.
+func (s *service) GetFreeLiquidity(ctx context.Context) (int64, error) {
+	result, err := s.callView(ctx, "free_liquidity", nil)
+	if err != nil {
+		return 0, err
+	}
+	return scValToI128(result)
+}
+
 // GetTotalManagedAssets returns the total assets under management
 func (s *service) GetTotalManagedAssets(ctx context.Context) (int64, error) {
 	result, err := s.callView(ctx, "total_managed_assets", nil)
@@ -133,12 +144,56 @@ func (s *service) GetBorrowAPR(ctx context.Context) (int64, error) {
 }
 
 // GetBorrowIndex returns the cumulative borrow index from the vault (WAD scale)
-func (s *service) GetBorrowIndex(ctx context.Context) (int64, error) {
+func (s *service) GetBorrowIndex(ctx context.Context) (types.I128, error) {
 	result, err := s.callView(ctx, "get_borrow_index", nil)
+	if err != nil {
+		return types.I128{}, err
+	}
+	return scValToExactI128(result)
+}
+
+// GetQueuedShares returns the shares held in escrow for queued redemptions.
+func (s *service) GetQueuedShares(ctx context.Context) (types.I128, error) {
+	result, err := s.callView(ctx, "queued_shares", nil)
+	if err != nil {
+		return types.I128{}, err
+	}
+	return scValToExactI128(result)
+}
+
+// GetQueuedAssets returns the current value of all queued shares, in stroops.
+func (s *service) GetQueuedAssets(ctx context.Context) (int64, error) {
+	result, err := s.callView(ctx, "queued_assets", nil)
 	if err != nil {
 		return 0, err
 	}
 	return scValToI128(result)
+}
+
+// GetMinQueueAssets returns the smallest redemption request, in stroops.
+func (s *service) GetMinQueueAssets(ctx context.Context) (int64, error) {
+	result, err := s.callView(ctx, "min_queue_assets", nil)
+	if err != nil {
+		return 0, err
+	}
+	return scValToI128(result)
+}
+
+// GetMaxBorrowRate returns the borrow rate ceiling (WAD scale), or nil when
+// the vault is uncapped.
+func (s *service) GetMaxBorrowRate(ctx context.Context) (*types.I128, error) {
+	result, err := s.callView(ctx, "max_borrow_rate", nil)
+	if err != nil {
+		return nil, err
+	}
+	if result.Type == xdr.ScValTypeScvVoid {
+		return nil, nil //nolint:nilnil // documented contract: nil means the vault is uncapped
+	}
+	rate, err := scValToExactI128(result)
+	if err != nil {
+		return nil, err
+	}
+	return &rate, nil
 }
 
 // IsUserLocked checks if a user's vault shares are locked
@@ -196,6 +251,58 @@ func (s *service) AllowlistEnforced(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return scValToBool(result)
+}
+
+// ExitDeadline returns the vault's exit_deadline for address, or nil when
+// the contract returns None.
+func (s *service) ExitDeadline(ctx context.Context, address string) (*time.Time, error) {
+	const fnName = "exit_deadline"
+
+	args, err := userViewArgs(fnName, address)
+	if err != nil {
+		return nil, err
+	}
+	result, err := s.callView(ctx, fnName, args)
+	if err != nil {
+		return nil, err
+	}
+	if result.Type == xdr.ScValTypeScvVoid {
+		return nil, nil
+	}
+	secs, err := scValToU64(result)
+	if err != nil {
+		return nil, err
+	}
+	t := time.Unix(int64(secs), 0).UTC()
+	return &t, nil
+}
+
+// IsFrozen reports the vault's is_frozen view for address.
+func (s *service) IsFrozen(ctx context.Context, address string) (bool, error) {
+	const fnName = "is_frozen"
+
+	args, err := userViewArgs(fnName, address)
+	if err != nil {
+		return false, err
+	}
+	result, err := s.callView(ctx, fnName, args)
+	if err != nil {
+		return false, err
+	}
+	return scValToBool(result)
+}
+
+// WithdrawGracePeriod returns the vault's post-revocation withdraw window.
+func (s *service) WithdrawGracePeriod(ctx context.Context) (time.Duration, error) {
+	result, err := s.callView(ctx, "withdraw_grace_period", nil)
+	if err != nil {
+		return 0, err
+	}
+	secs, err := scValToU64(result)
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(secs) * time.Second, nil
 }
 
 // GetLockPeriod returns the lock period in seconds

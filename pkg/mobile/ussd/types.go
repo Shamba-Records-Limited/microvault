@@ -2,13 +2,17 @@ package ussd
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
 	"github.com/Shamba-Records-Limited/microvault/pkg/contracts"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/moneygram"
+	"github.com/Shamba-Records-Limited/microvault/pkg/pilot"
 	"github.com/Shamba-Records-Limited/microvault/pkg/pin"
+	stellartypes "github.com/Shamba-Records-Limited/microvault/pkg/stellar/types"
 )
 
 //
@@ -84,8 +88,17 @@ type USSDHandler struct {
 	mpesaPromptOn   bool
 	carrierPrompter CarrierRepaymentPrompter
 	airtelPromptOn  bool
+	promptFee       PromptFeeEstimate
 	accountNotifier contracts.AccountNotifier
 	loanNotifier    contracts.LoanNotifier
+
+	dialString       string
+	alerts           alerts.Service
+	dialMismatchSeen sync.Map
+
+	pilotGate            pilot.Gate
+	mobileMoneyBorrowOff bool
+	askCreditConsent     bool
 }
 
 //
@@ -175,6 +188,27 @@ type RateService interface {
 	GetExchangeRate(ctx context.Context, currency string) (sellRate float64, err error)
 }
 
+// DisbursementQuoter prices a mobile money disbursement with the provider
+// that will execute it. Optional: a RateService that implements it lets the
+// loan be priced and pinned to that provider before anything is borrowed.
+type DisbursementQuoter interface {
+	QuoteDisbursement(ctx context.Context, req DisbursementQuoteRequest) (*DisbursementQuote, error)
+}
+
+// DisbursementQuoteRequest is the loan as requested, in local currency cents.
+type DisbursementQuoteRequest struct {
+	LocalAmount   int64
+	LocalCurrency string
+	CountryCode   string
+}
+
+// DisbursementQuote is the provider chosen to disburse and its sell rate in
+// local units per USD. An empty Provider leaves the choice to disbursement.
+type DisbursementQuote struct {
+	Provider string
+	SellRate float64
+}
+
 // LoanService defines the interface for loan-related operations.
 // Implementations live in the lending module; the USSD handler depends only on
 // this consumer-defined interface.
@@ -184,6 +218,10 @@ type LoanService interface {
 
 	// RequestLoan orchestrates the full loan disbursement cycle.
 	RequestLoan(ctx context.Context, req *LoanRequest) (any, error)
+
+	// HasOutstandingLoan reports whether the user has a loan in progress, owed,
+	// or defaulted, which stops them borrowing again.
+	HasOutstandingLoan(ctx context.Context, userID string) (bool, error)
 
 	// CheckLoanEligibility checks whether the user qualifies for the requested amount.
 	CheckLoanEligibility(ctx context.Context, userID string, amount int64, duration int) (*LoanApproval, error)
@@ -222,8 +260,24 @@ type RepaymentPrompter interface {
 	// PromptRepayment pushes a prompt at the borrower's handset for the full
 	// payoff. It returns once the prompt is accepted for delivery, not when
 	// it is paid; an error means the push was refused outright.
-	PromptRepayment(ctx context.Context, loanID, phoneNumber string) error
+	PromptRepayment(ctx context.Context, loanID, phoneNumber string) (PromptedRepayment, error)
 }
+
+// PromptedRepayment is what the borrower's prompt asks them to pay, which
+// can exceed the quote when the collector adds its fee. A zero AmountMinor
+// means unknown, and the quote is shown instead.
+type PromptedRepayment struct {
+	AmountMinor int64
+	Currency    string
+	// FeeMinor is the collector's fee included in AmountMinor; zero when it
+	// adds none.
+	FeeMinor int64
+}
+
+// PromptFeeEstimate estimates the fee a collector adds to a prompt on rail
+// ("mpesa", "airtel") for amountMinor of currency. ok is false when the rail
+// adds no fee of its own.
+type PromptFeeEstimate func(rail string, amountMinor int64, currency string) (feeMinor int64, ok bool)
 
 // CarrierRepaymentPrompter is the capability of pushing a prompt on a named
 // rail. The borrower chooses their network from the repay menu rather than
@@ -234,7 +288,7 @@ type CarrierRepaymentPrompter interface {
 	// PromptRepaymentVia pushes a prompt for the full payoff on the named
 	// cash-in provider. The provider id is the registry's own ("mpesa",
 	// "airtel"); an unregistered one is an error, never a silent fallback.
-	PromptRepaymentVia(ctx context.Context, loanID, phoneNumber, providerID string) error
+	PromptRepaymentVia(ctx context.Context, loanID, phoneNumber, providerID string) (PromptedRepayment, error)
 }
 
 // MoneyGram's production on-ramp bounds, in stroops.
@@ -248,20 +302,27 @@ const (
 // is the figure to show on USSD screens, in SMS reminders, and to validate
 // borrower payments against (with ±2 % tolerance).
 type RepaymentQuote struct {
-	LoanID             string
-	AmountUSDCStroops  int64   // What the borrower owes in USDC, stroops.
-	AmountLocalCents   int64   // Same, converted at the FX rate below.
-	LocalCurrency      string  // ISO 4217 (e.g. "KES").
-	BorrowIndexAtQuote int64   // WAD scale (1e18).
-	FXRate             float64 // local-per-USD at quote time.
-	QuoteSource        string  // "mg_primary" | "yc_fallback" | "stale_cache".
-	AsOf               time.Time
+	LoanID            string
+	AmountUSDCStroops int64 // What the borrower owes in USDC, stroops.
+	// The parts of AmountUSDCStroops by destination: the vault, the reserve
+	// (penalty, after the legal cap) and the treasury (fees).
+	VaultDebtStroops     int64
+	PenaltyStroops       int64
+	PenaltyWaivedStroops int64 // Removed by the legal cap; not owed.
+	ServiceFeeStroops    int64
+	AmountLocalCents     int64             // Same, converted at the FX rate below.
+	LocalCurrency        string            // ISO 4217 (e.g. "KES").
+	BorrowIndexAtQuote   stellartypes.I128 // WAD scale (1e18).
+	FXRate               float64           // local-per-USD at quote time.
+	QuoteSource          string            // "mg_primary" | "yc_fallback" | "stale_cache".
+	AsOf                 time.Time
 }
 
 // LoanProductConfig provides loan product parameters for the USSD flow.
 // It is loaded once at startup from the highest-priority active loan product.
 type LoanProductConfig struct {
 	ProductID         string // UUID of the loan product record.
+	Name              string // Shown when the borrower chooses between products.
 	MinAmountCents    int64  // Minimum loan in fiat cents (e.g. 50000 = KES 500).
 	MaxAmountCents    int64  // Maximum auto-approved loan in fiat cents (e.g. 300000 = KES 3,000).
 	Currency          string // ISO 4217 currency code (e.g. "KES").
@@ -269,6 +330,30 @@ type LoanProductConfig struct {
 	RepaymentSchedule string // Repayment cadence (e.g. "lump_sum").
 	InterestRateBps   int32  // Fallback annual rate in basis points; vault APR takes precedence.
 	OriginationFeeBps int32  // One-off fee in bps (1 bps = 0.01 %). Zero when product has none.
+}
+
+// ProductCatalog is implemented by a LoanService that offers several products
+// and decides per borrower which they may take. ProductsFor returns them in
+// display order, each MaxAmountCents already capped at what the borrower may
+// borrow; an empty list means no offer.
+type ProductCatalog interface {
+	ProductsFor(ctx context.Context, userID string) ([]LoanProductConfig, error)
+}
+
+// LoanTerms are the borrower policy terms disclosed before a loan is accepted.
+// Rates are annual, in basis points; every tier day but the last adds
+// LateFeeBps, the last adds DefaultPenaltyBps.
+type LoanTerms struct {
+	MaxAPRBps         int32
+	LateFeeBps        int32
+	DefaultPenaltyBps int32
+	PenaltyTierDays   []int32
+}
+
+// LoanTermsProvider is implemented by a LoanService that has a borrower policy
+// to disclose. GetLoanTerms returns nil when no borrower policy is in force.
+type LoanTermsProvider interface {
+	GetLoanTerms(ctx context.Context) (*LoanTerms, error)
 }
 
 // PINService defines the interface for PIN management operations used by the
@@ -321,6 +406,10 @@ type RegisterUserRequest struct {
 	PinHash  string
 	PinSetAt *time.Time
 
+	// CreditConsentAt is when the user agreed to share their details with
+	// the credit partner. Nil when they declined or were not asked.
+	CreditConsentAt *time.Time
+
 	// Optional SEP-9 bio (MoneyGram cash-pickup prefill). Empty when the user
 	// skips the bio step. BirthDate is YYYY-MM-DD.
 	BirthDate  string
@@ -354,6 +443,10 @@ type LoanRequest struct {
 	// expose the cash-pickup branch yet.
 	PayoutMethod string
 
+	// RampProvider pins the off-ramp the loan was quoted against, so
+	// disbursement does not re-route to a provider priced differently.
+	RampProvider string
+
 	// Cash-pickup-only KYC fields (MoneyGram). Ignored by mobile-money flows.
 	FirstName          string
 	LastName           string
@@ -363,6 +456,13 @@ type LoanRequest struct {
 	City               string
 	AddressCountryCode string
 	ChildAccountIndex  uint32 // per-user Stellar derivation index for SEP-10 memo
+
+	// Language is the session language the borrower accepted in. AcceptedAt
+	// is when the PIN confirmed the loan. Disclosure is nil when no borrower
+	// policy was in force, so no terms screen was shown.
+	Language   string
+	AcceptedAt time.Time
+	Disclosure *LoanDisclosure
 }
 
 // LoanApproval contains the result of a loan eligibility check, including approval status and terms.

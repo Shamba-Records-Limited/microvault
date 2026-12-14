@@ -70,6 +70,10 @@ Two things to read off the diagram:
    `/api/v1/mobile/ussd/:provider`. The route is registered in
    [`internal/core/pkg/routes/public_routes.go`](../../internal/core/pkg/routes/public_routes.go);
    the `:provider` URL param selects the transport. `USSDController.HandleCallback`
+   first checks the `token` query parameter against `USSD_CALLBACK_TOKEN` in
+   constant time and answers `401 END Unauthorized` on a mismatch; an unset
+   token rejects every callback. Configure the gateway's callback URL as
+   `.../api/v1/mobile/ussd/africastalking?token=<USSD_CALLBACK_TOKEN>`. It then
    reads the form into a `map[string]string` and hands it to
    `ussd.USSDService.HandleRequest`.
 
@@ -90,7 +94,10 @@ Two things to read off the diagram:
    `handleInitialRequest` calls `UserService.GetUserWithAccounts` and routes
    to registration (unknown number) or the main menu (registered user). On a
    retry with the same session ID the menu is always reset to `main` to
-   avoid stale state.
+   avoid stale state. A fresh dial also compares the gateway's `serviceCode`
+   with `USSD_DIAL_STRING` and raises the `USSD dial string mismatch` ops
+   alert once per wrong code, since SMS copy tells borrowers to dial the
+   configured code.
 
 5. **Menu dispatch.** `handleMenuInput` looks up `session.CurrentMenu` in the
    `MenuRegistry` and invokes that menu's `MenuHandler` with a `MenuContext`
@@ -118,11 +125,57 @@ interfaces declared in [`pkg/mobile/ussd/types.go`](../../pkg/mobile/ussd/types.
 | `ussd.UserService` | `GetUserWithAccounts`, `RegisterUser` | `adapters.UserServiceAdapter` (in `pkg/mobile/ussd/adapters`) |
 | `ussd.LoanService` | `GetUserLoans`, `RequestLoan`, `CheckLoanEligibility`, `GetProductConfig`, `GetRepaymentQuote` | `LoanServiceAdapter` (in the credit module) |
 | `ussd.RateService` | `GetExchangeRate` | `RateServiceAdapter` (in the credit module) |
+| `ussd.DisbursementQuoter` (optional, on the rate service) | `QuoteDisbursement` | `RateServiceAdapter` with routing on: prices a mobile money loan with the provider that will disburse it and pins that provider on `LoanRequest.RampProvider` |
 | `ussd.PINService` | `SetPIN`, `VerifyPIN`, `ChangePIN`, `ResetPIN`, `IsLocked`, `HasPIN`, security-question methods | `pin.Service` (in `pkg/pin`) |
 
 Plus a `contracts.AccountNotifier` for side-effect SMS (registration
 confirmations, PIN warnings, lockout notices). Passing `nil` for the notifier
-substitutes a no-op.
+substitutes a no-op. `HandlerDeps.DialString` and `HandlerDeps.Alerts` feed
+the dial-string check; a blank dial string disables it.
+
+### Which repayment prompt is offered
+
+A repayment prompt (M-Pesa STK push or Airtel Money push) only reaches a
+wallet on the network the borrower is dialing from. The repay menu therefore
+reads the session's `networkCode` (`63902` Safaricom, `63903` Airtel) and
+offers only the matching prompt; on another Kenyan network it offers none.
+The paybill is always listed. When the gateway sends no usable code, the
+number's prefix allocation orders the prompts but hides neither, since
+ported numbers keep their old prefix. See [Airtel Money](../airtel/README.md).
+
+### Pilot access gate
+
+While `ENABLE_PILOT_ACCESS_GATE` is on, `HandlerDeps.PilotGate` (a
+[`pilot.Gate`](../../pkg/pilot/pilot.go) over the `pilot_users` table) limits
+the service to approved people. A person is approved by **phone number and
+national ID**; the name is only used to greet them in the invite SMS.
+
+| Point | Check | On failure |
+|---|---|---|
+| First dial, unregistered number | Phone has an active row | END `pilot_closed` |
+| National ID step, before the "already registered" check | ID matches the row for this phone | CON `pilot_id_mismatch`; END after 2 misses |
+| `completeRegistration` | Phone and ID still match | END `pilot_closed`, no account created |
+| First dial, registered user | Their current phone and ID match an active row | END `pilot_suspended` |
+
+A failed lookup ends the session rather than letting the number through.
+A new SIM has to be approved too: list the new number with the same national
+ID and the borrower recovers onto it through the usual `recover_offer` flow.
+Revoking acts on every row sharing the national ID, and the credit module
+refuses loans to a revoked borrower as well; repayments are always accepted.
+`nil` (the gate off) skips every check. The list is managed with
+`pilot-users` in the credit module (`make pilot-*`).
+
+### PIN and recovery attempts
+
+Wrong PINs and wrong security answers share one counter on the user row.
+`pin.Service` claims each attempt with a single `UPDATE ... RETURNING`
+(`UserRepository.ClaimPINAttempt`) **before** comparing, so concurrent
+guesses cannot read the same count, and the update that reaches
+`pin.MaxPINAttempts` also sets `pin_locked_until` for `PIN_LOCKOUT_SECONDS`
+(default 15 minutes). A correct PIN or a correct
+pair of answers resets it (`ResetPINAttempts`). While locked, PIN entry and
+both recovery flows (SIM recovery and PIN recovery) answer with the lockout
+message instead of checking anything.
 
 ### Adding a USSD transport
 
@@ -206,7 +259,8 @@ resp, err := smsSvc.GetProvider("africastalking").SendSMS(ctx, sms.SMSRequest{
 `SMSService` is a name → `SMSProvider` registry. `SMSRequest` carries the
 recipient list (`To` for one, `ToMultiple` for bulk), message body, sender
 ID, and a typed `ProviderOptions` map for provider-specific extras. The
-response is `SMSResponse` with a typed `ProviderData` field.
+response is `SMSResponse`: the raw `ProviderData` plus one `Recipient` per
+number with the gateway's message ID, status code and cost.
 
 The platform doesn't call `SMSService` directly from handlers. It goes
 through `pkg/notifications`, which wraps an `SMSProvider` in a
@@ -214,30 +268,36 @@ through `pkg/notifications`, which wraps an `SMSProvider` in a
 domain code depends on `contracts.Notifier` / `contracts.AccountNotifier`
 and stays ignorant of SMS as a transport.
 
+Every send is a `notifications.Message` with a `Kind` (`loan.disbursed`,
+`account.pilot_invite`, `credit.<event>`) and a `Ref` (the loan or user ID).
+Built with `WithSendRecorder(sms.Log, "africastalking")`, `SMSNotifier`
+records each send in `sms_messages`: the gateway's message ID, the number,
+kind, ref and status (`Submitted`, `Rejected` with the gateway's reason, or
+`SendFailed` when the request itself failed). The body is never stored. A
+rejected recipient is returned as `notifications.ErrRejected`.
+
 ### Inbound: delivery reports
 
 When a provider delivers (or fails to deliver) a message, it POSTs to
 `/api/v1/mobile/sms/:provider/delivery`. The route lands in
-`SMSCallbackController.HandleDeliveryReport`, which parses the form into an
-`sms.DeliveryReport` (message ID, status, phone, network, failure reason)
-and hands it to `sms.DeliveryReportHandler.HandleReport`.
+`SMSCallbackController.HandleDeliveryReport`, which first checks the `token`
+query parameter against `SMS_CALLBACK_TOKEN` in constant time and answers
+`401` on a mismatch; an unset token rejects every report. Configure the
+gateway's delivery-report URL as
+`.../api/v1/mobile/sms/africastalking/delivery?token=<SMS_CALLBACK_TOKEN>`.
+It then reads the body with the provider's `sms.ReportParser` (registered with
+`controllers.WithReportParser`; Africa's Talking's form-encoded
+`sms.ParseFormReport` is the default) into an `sms.DeliveryReport`
+(message ID, status, phone, network, failure reason) and hands it to
+`sms.DeliveryReportHandler.HandleReport`. A parser that returns
+`sms.ErrReportUnauthenticated` gets a `401`; any other parse error a `400`.
 
 By default the handler logs each report as a structured `slog` entry with the
-phone number redacted. Override the sink with `sms.WithReportHandler`:
-
-```go
-h := sms.NewDeliveryReportHandler(
-    sms.WithReportHandler(func(ctx context.Context, r sms.DeliveryReport) {
-        if r.IsFinalStatus() {
-            // persist to your delivery-tracking table
-        }
-    }),
-)
-```
-
-`DeliveryReport.IsFinalStatus()` returns true for terminal states
-(`Sent`, `Submitted`, `Buffered`, `Rejected`, `Success`, `Failed`,
-`AbsentSubscriber`, `Expired`), i.e. no further updates expected.
+phone number redacted. The services build it with `sms.WithLog`, which also
+moves the matching `sms_messages` row to the reported status. A row in a
+final status (`Success`, `Failed`, `Rejected`, `Expired`, `SendFailed`) is
+never overwritten by a late report. `sms.WithReportHandler` replaces the sink
+entirely.
 
 ### Adding an SMS transport
 
@@ -278,11 +338,62 @@ smsSvc.RegisterProvider("mygateway", mygateway.NewGatewaySMSAdapter(/* cfg */))
 ```
 
 **3.** For delivery reports, point the gateway at
-`POST /api/v1/mobile/sms/mygateway/delivery`. The route already exists; the
-`:provider` param is informational (the controller doesn't switch on it, since
-the `DeliveryReport` shape is provider-agnostic). If your gateway POSTs a
-different field set, extend `DeliveryReport` and the parsing in
-`SMSCallbackController.HandleDeliveryReport`.
+`POST /api/v1/mobile/sms/mygateway/delivery?token=<SMS_CALLBACK_TOKEN>`. The
+route already exists. If the gateway posts anything other than Africa's
+Talking's form fields, write an `sms.ReportParser` that maps its body onto
+`DeliveryReport` (statuses in the `Success`/`Failed`/`Rejected`/`Expired`/`Sent`
+vocabulary the log and portal read) and register it with
+`controllers.WithReportParser("mygateway", parser)`.
+
+---
+
+## Choosing a gateway: Africa's Talking or Mobile Sasa
+
+`SMS_PROVIDER` picks the gateway outbound SMS go through: `africastalking`
+(the default) or `mobilesasa`. Both adapters are registered at boot; the
+notifier sends through the chosen one and records sends under its name.
+USSD needs no switch: both USSD adapters are always registered, and the
+gateway's callback URL (`/api/v1/mobile/ussd/africastalking` or
+`/api/v1/mobile/ussd/mobilesasa`) decides which one reads the step.
+
+| Variable | Needed for | Purpose |
+| --- | --- | --- |
+| `SMS_PROVIDER` | always | `africastalking` or `mobilesasa` |
+| `MOBILESASA_API_TOKEN` | `mobilesasa` | `mbs_` token with the send-messages scope |
+| `MOBILESASA_SENDER_ID` | `mobilesasa` | Approved sender name (case-sensitive) |
+| `MOBILESASA_CALLBACK_URL` | optional | Sent with every message: `https://<core>/api/v1/mobile/sms/mobilesasa/delivery?token=<SMS_CALLBACK_TOKEN>`; https only, at most 255 characters |
+| `MOBILESASA_WEBHOOK_SECRET` | recommended | The team's webhook secret; when set, delivery reports and USSD steps must also carry a valid `X-MobileSasa-Signature` |
+| `MOBILESASA_BASE_URL` | optional | API host override (https) |
+| `MOBILESASA_HTTP_TIMEOUT` | optional | Seconds per send; 30 by default |
+
+`pkg/mobile/mobilesasa` holds the gateway contract: the v1/v2 send client,
+response codes, the signature `Verifier`, the delivery-report body, and two
+normalisers the adapters use:
+
+- `MobileNetworkCode` turns the gateway's network names and its USSD
+  `networkCode` digits (`1` Safaricom, `2` Airtel, `3` Telkom, `4` Equitel)
+  into the MCC+MNC codes the USSD network mapper expects (`63902`, …).
+- `USSDServiceCode` strips the subscriber input the gateway splices into
+  `serviceCode` (`*657*45*1*2500#` → `*657*45#`), so the dial-string check
+  sees the code the subscriber dialled.
+
+Behaviour worth knowing:
+
+- Each recipient is sent as its own v2 request with a fresh tracking ID, so
+  every number gets its own message ID in `sms_messages`. A send is retried
+  only when the gateway refused it unprocessed (`429`) or the connection was
+  never made; a timeout after the request went out is not retried, as the
+  message may already be queued.
+- A refused message (no balance, unknown sender, invalid phone, the daily
+  duplicate block) comes back as a rejected recipient with the gateway's
+  message and code as the reason. A bad token or missing scope fails the
+  whole send.
+- `cost` in `sms_messages` is the number of parts billed (`1 part`), not KES.
+- Delivery statuses map onto the log's vocabulary: `Delivered` → `Success`,
+  `Unreachable` → `Failed` with the carrier's reason, the rest unchanged. A
+  recipient that arrives as a SHA-256 hash leaves the phone number blank.
+- The gateway has no sandbox. Sends from a trial account reach only the
+  account owner's number.
 
 ---
 
@@ -385,3 +496,5 @@ loan surface into the USSD handler.
   `ussd.PINService`.
 - [`docs/offramp/README.md`](../offramp/README.md), the off-ramp area doc
   (settlement modes, webhook state machine, provider overrides).
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

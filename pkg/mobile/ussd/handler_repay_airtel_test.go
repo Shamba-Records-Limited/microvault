@@ -16,13 +16,13 @@ type carrierLoanSvc struct {
 	viaErr   error
 }
 
-func (s *carrierLoanSvc) PromptRepaymentVia(_ context.Context, loanID, _, providerID string) error {
+func (s *carrierLoanSvc) PromptRepaymentVia(_ context.Context, loanID, _, providerID string) (PromptedRepayment, error) {
 	if s.viaErr != nil {
-		return s.viaErr
+		return PromptedRepayment{}, s.viaErr
 	}
 	s.via = append(s.via, providerID)
 	s.viaLoans = append(s.viaLoans, loanID)
-	return nil
+	return PromptedRepayment{}, nil
 }
 
 // newCarrierHarness enables both prompt rails.
@@ -43,8 +43,8 @@ func carrierSvc() *carrierLoanSvc {
 	return svc
 }
 
-// The borrower picks their network. Both prompt rails are offered by name,
-// so nothing is inferred from their MSISDN.
+// With no network reported and no recognisable prefix, both prompt rails are
+// offered by name and the borrower picks.
 func TestRepayRails_OffersBothCarriersByName(t *testing.T) {
 	svc := carrierSvc()
 	h := newCarrierHarness(t, svc, "247247")
@@ -166,6 +166,7 @@ func TestRepayRailStrings_AreGSM7(t *testing.T) {
 	keys := []string{
 		"repay_rail_mpesa", "repay_rail_airtel", "repay_mobile_paybill",
 		"repay_mpesa_sent", "repay_airtel_sent", "repay_mpesa_inflight",
+		"repay_rail_with_fee", "repay_mpesa_sent_fee", "repay_airtel_sent_fee",
 	}
 	for _, lang := range []string{"en", "sw", "fr"} {
 		for _, k := range keys {
@@ -179,6 +180,94 @@ func TestRepayRailStrings_AreGSM7(t *testing.T) {
 					t.Errorf("%s %s: %q may not survive the USSD display:\n%s", lang, k, r, msg)
 				}
 			}
+		}
+	}
+}
+
+func railKeys(rails []repayRail) []string {
+	keys := make([]string, 0, len(rails))
+	for _, r := range rails {
+		keys = append(keys, r.key)
+	}
+	return keys
+}
+
+func TestRepayRails_RoutesByReportedNetwork(t *testing.T) {
+	h := newCarrierHarness(t, carrierSvc(), "247247")
+	cases := map[string]struct {
+		networkCode string
+		phone       string
+		want        []string
+	}{
+		"safaricom sim gets only the mpesa prompt":            {"63902", "254733000111", []string{"mpesa", "paybill"}},
+		"airtel sim gets only the airtel prompt":              {"63903", "254722000111", []string{"airtel", "paybill"}},
+		"telkom sim gets no prompt":                           {"63907", "254772000111", []string{"paybill"}},
+		"equitel sim gets no prompt":                          {"63999", "254764000111", []string{"paybill"}},
+		"no network code: airtel prefix is listed first":      {"", "254733000111", []string{"airtel", "mpesa", "paybill"}},
+		"no network code: safaricom prefix keeps mpesa first": {"", "254722000111", []string{"mpesa", "airtel", "paybill"}},
+		"sandbox code falls back to the prefix":               {"99999", "254733000111", []string{"airtel", "mpesa", "paybill"}},
+		"foreign network code falls back to the prefix":       {"64101", "254722000111", []string{"mpesa", "airtel", "paybill"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			session := &Session{Data: map[string]any{}, NetworkCode: tc.networkCode, PhoneNumber: tc.phone}
+			got := railKeys(h.mobileRepayRails(session))
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("rails = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRepayRails_ReportedAirtelWithRailOffShowsPaybillOnly(t *testing.T) {
+	h := newCarrierHarness(t, carrierSvc(), "247247")
+	h.carrierPrompter = nil
+
+	got := railKeys(h.mobileRepayRails(&Session{Data: map[string]any{}, NetworkCode: "63903", PhoneNumber: "254733000111"}))
+
+	if strings.Join(got, ",") != "paybill" {
+		t.Fatalf("rails = %v, want only paybill", got)
+	}
+}
+
+// Without a paybill (Daraja not configured) a prompt rail still offers
+// mobile money, with no paybill line.
+func TestRepayRails_PromptOnlyWithoutPaybill(t *testing.T) {
+	svc := &promptingLoanSvc{}
+	svc.loans = []any{loanRow("l1", "LN-1", "disbursed")}
+	h := newPromptHarness(t, svc, "")
+
+	if got := railKeys(h.repayRails(&Session{Data: map[string]any{}}, repayLoanChoice{})); strings.Join(got, ",") != "mobile" {
+		t.Fatalf("rails = %v, want mobile", got)
+	}
+	if got := railKeys(h.mobileRepayRails(&Session{Data: map[string]any{}})); strings.Join(got, ",") != "mpesa" {
+		t.Fatalf("mobile rails = %v, want only mpesa", got)
+	}
+}
+
+// With no paybill and no prompt the borrower's network can take, the mobile
+// menu ends rather than rendering an empty list.
+func TestRepayMobileMenu_NothingOfferedEnds(t *testing.T) {
+	svc := &promptingLoanSvc{}
+	svc.loans = []any{loanRow("l1", "LN-1", "disbursed")}
+	h := newPromptHarness(t, svc, "")
+
+	session := &Session{Data: map[string]any{}, NetworkCode: "63903", PhoneNumber: "254733000111"}
+	resp, err := h.showRepayMobileMenu(session, repayLoanChoice{ID: "l1", DisplayAmount: "KES 100.00"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(resp, "END ") {
+		t.Fatalf("resp = %q, want END", resp)
+	}
+}
+
+// With neither a paybill nor a prompt rail, mobile money is not offered.
+func TestRepayRails_NoMobileWithoutPaybillOrPrompt(t *testing.T) {
+	h := newRepayHarness(t, &repayLoanSvc{}, "")
+	for _, r := range h.repayRails(&Session{Data: map[string]any{}}, repayLoanChoice{}) {
+		if r.key == "mobile" {
+			t.Fatal("mobile money was offered with no way to pay")
 		}
 	}
 }

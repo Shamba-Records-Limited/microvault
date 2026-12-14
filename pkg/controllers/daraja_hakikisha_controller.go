@@ -8,11 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/config"
 	"github.com/Shamba-Records-Limited/microvault/pkg/loanref"
+	"github.com/Shamba-Records-Limited/microvault/pkg/middleware"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/mpesa"
 	"github.com/Shamba-Records-Limited/microvault/pkg/repository"
 )
@@ -51,11 +52,11 @@ type hakikishaResolver struct {
 	repo repository.MpesaTransactionRepository
 }
 
-func (r hakikishaResolver) ResolveAccount(accountNumber string) (accountName string, found bool, err error) {
+func (r hakikishaResolver) ResolveAccount(ctx context.Context, accountNumber string) (accountName string, found bool, err error) {
 	// Hakikisha sits in front of a customer holding a handset; bounded well
 	// inside whatever timeout Safaricom applies, matching the discipline
 	// C2BValidation already uses for the same reason.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	loanID, err := r.repo.GetLoanIDByReference(ctx, accountNumber)
@@ -72,14 +73,14 @@ func (r hakikishaResolver) ResolveAccount(accountNumber string) (accountName str
 
 // allowedCIDR mirrors DarajaCallbackController's. Safaricom is the caller on
 // this route too, even though the auth model differs from every other one.
-func (ctrl *DarajaHakikishaController) allowedCIDR(c *fiber.Ctx) error {
+func (ctrl *DarajaHakikishaController) allowedCIDR(c fiber.Ctx) error {
 	if len(ctrl.config.CallbackAllowedCIDRs) == 0 {
 		if ctrl.serverEnv == "production" {
 			return fiber.NewError(fiber.StatusForbidden, "callback allowlist not configured")
 		}
 		return nil
 	}
-	clientIP := c.IP()
+	clientIP := middleware.ClientIP(c)
 	for _, cidr := range ctrl.config.CallbackAllowedCIDRs {
 		if cidrMatch(clientIP, cidr) {
 			return nil
@@ -100,7 +101,7 @@ func (ctrl *DarajaHakikishaController) allowedCIDR(c *fiber.Ctx) error {
 // @Failure 401 {object} map[string]string "errorCode, errorMessage"
 // @Failure 403 {object} fiber.Error "Source not permitted"
 // @Router /api/v1/callbacks/daraja/{slug}/hakikisha/oauth/token [post]
-func (ctrl *DarajaHakikishaController) Token(c *fiber.Ctx) error {
+func (ctrl *DarajaHakikishaController) Token(c fiber.Ctx) error {
 	if err := ctrl.allowedCIDR(c); err != nil {
 		return err
 	}
@@ -122,6 +123,7 @@ func (ctrl *DarajaHakikishaController) Token(c *fiber.Ctx) error {
 	}
 	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(ctrl.config.HakikishaSigningKey))
 	if err != nil {
+		middleware.NoteError(c, err)
 		return fiber.NewError(fiber.StatusInternalServerError, "could not issue a token")
 	}
 
@@ -146,7 +148,7 @@ func (ctrl *DarajaHakikishaController) Token(c *fiber.Ctx) error {
 // @Failure 403 {object} fiber.Error "Source not permitted"
 // @Failure 422 {object} fiber.Error "Undecodable request"
 // @Router /api/v1/callbacks/daraja/{slug}/hakikisha/resolve [post]
-func (ctrl *DarajaHakikishaController) Resolve(c *fiber.Ctx) error {
+func (ctrl *DarajaHakikishaController) Resolve(c fiber.Ctx) error {
 	if err := ctrl.allowedCIDR(c); err != nil {
 		return err
 	}
@@ -156,6 +158,7 @@ func (ctrl *DarajaHakikishaController) Resolve(c *fiber.Ctx) error {
 
 	req, err := mpesa.ParseHakikishaRequest(c.Body())
 	if err != nil {
+		middleware.NoteError(c, err)
 		return fiber.NewError(fiber.StatusUnprocessableEntity, "could not decode the request")
 	}
 
@@ -166,7 +169,7 @@ func (ctrl *DarajaHakikishaController) Resolve(c *fiber.Ctx) error {
 		return c.JSON(mpesa.AccountNotFound(req.AccountNumber))
 	}
 
-	_, found, err := ctrl.resolver.ResolveAccount(req.AccountNumber)
+	_, found, err := ctrl.resolver.ResolveAccount(c.Context(), req.AccountNumber)
 	if err != nil || !found {
 		return c.JSON(mpesa.AccountNotFound(req.AccountNumber))
 	}
@@ -179,7 +182,7 @@ func (ctrl *DarajaHakikishaController) Resolve(c *fiber.Ctx) error {
 }
 
 // checkBearer validates the token minted by Token.
-func (ctrl *DarajaHakikishaController) checkBearer(c *fiber.Ctx) error {
+func (ctrl *DarajaHakikishaController) checkBearer(c fiber.Ctx) error {
 	header := c.Get("Authorization")
 	const prefix = "Bearer "
 	if !strings.HasPrefix(header, prefix) {
@@ -192,6 +195,7 @@ func (ctrl *DarajaHakikishaController) checkBearer(c *fiber.Ctx) error {
 		return []byte(ctrl.config.HakikishaSigningKey), nil
 	})
 	if err != nil {
+		middleware.NoteError(c, err)
 		return hakikishaAuthError(c, "invalid_token", "token is invalid or expired")
 	}
 	return nil
@@ -200,15 +204,16 @@ func (ctrl *DarajaHakikishaController) checkBearer(c *fiber.Ctx) error {
 // Register mounts the Hakikisha routes under the same slug every other
 // Daraja-facing route uses.
 func (ctrl *DarajaHakikishaController) Register(app fiber.Router) {
-	group := app.Group(fmt.Sprintf("/callbacks/daraja/%s/hakikisha", ctrl.config.CallbackSlug))
-	group.Post("/oauth/token", ctrl.Token)
-	group.Post("/resolve", ctrl.Resolve)
+	group := app.Group("/callbacks/daraja/:slug/hakikisha")
+	slug := requireSlug(ctrl.config.CallbackSlug)
+	group.Post("/oauth/token", slug, ctrl.Token)
+	group.Post("/resolve", slug, ctrl.Resolve)
 }
 
 // parseBasicAuth reads the client_credentials pair off the Authorization
 // header. Deliberately not net/http's ParseBasicAuth, which the fiber
 // context does not expose directly.
-func parseBasicAuth(c *fiber.Ctx) (username, password string, ok bool) {
+func parseBasicAuth(c fiber.Ctx) (username, password string, ok bool) {
 	header := c.Get("Authorization")
 	const prefix = "Basic "
 	if !strings.HasPrefix(header, prefix) {
@@ -216,6 +221,7 @@ func parseBasicAuth(c *fiber.Ctx) (username, password string, ok bool) {
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(header, prefix))
 	if err != nil {
+		middleware.NoteError(c, err)
 		return "", "", false
 	}
 	user, pass, found := strings.Cut(string(decoded), ":")
@@ -231,7 +237,7 @@ func constantTimeEqual(a, b string) bool {
 }
 
 // hakikishaAuthError writes Daraja's documented issuer error shape.
-func hakikishaAuthError(c *fiber.Ctx, code, message string) error {
+func hakikishaAuthError(c fiber.Ctx, code, message string) error {
 	return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 		"errorCode":    code,
 		"errorMessage": message,

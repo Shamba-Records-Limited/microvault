@@ -87,7 +87,7 @@ body), and an empty body signs as the two characters `"{}"`, never `""`.
    entity) → `VerdictRejected`, absolute, never reachable via a threshold.
 3. No risk score on a complete analysis → `VerdictReview` (see big idea 5).
 4. Score against `Thresholds.Reject`/`Thresholds.Review` — both configured
-   at runtime, not constants, per the source design. **Currently wired as
+   at runtime, not constants. **Currently wired as
    `elliptic.Thresholds{}`** in `cmd/credit/main.go` (zero-valued), which
    means every scored, unsanctioned screening routes to `VerdictReview`
    today — there is no admin control for these yet.
@@ -155,8 +155,11 @@ rescreen. Only a transition *from* `OnchainStateAbsent` queues a write.
 ## Persistence: three tables, one repository
 
 `CounterpartyRepository` spans all three — one bounded context, mirroring
-how `UserRepository` spans everything user-related. Migration:
-[`000018_compliance_screening.up.sql`](../../platform/database/migrations/000018_compliance_screening.up.sql).
+how `UserRepository` spans everything user-related. Migrations:
+[`000018_compliance_screening.up.sql`](../../platform/database/migrations/000018_compliance_screening.up.sql),
+and [`000022_counterparty_exit_deadline.up.sql`](../../platform/database/migrations/000022_counterparty_exit_deadline.up.sql)
+for the freeze intent (`frozen_by`/`frozen_at`), the mirrored
+`exit_deadline` and `exit_warning_level`.
 
 | Table | Model | Role |
 |---|---|---|
@@ -215,6 +218,43 @@ shares for a screened party, or the reverse.
 Both mean the same thing to a caller; the difference is which layer raised
 it, deposit-side custom logic vs. the OZ allowlist's own transfer gate.
 
+### Exit grace period and freeze
+
+Revocation does not trap a depositor's money, but it does not leave the
+exit open forever either. `disallow_depositor` starts an exit window:
+
+```rust
+disallow_depositor(caller, address)          // also sets exit_deadline = now + grace, if none is set
+freeze_depositor(caller, address)            // compliance role, no timelock: disallow and deadline = now
+extend_exit_deadline(caller, address, ts)    // compliance role: move a deadline later, or lift a freeze
+allow_depositor(caller, address)             // also clears the deadline
+set_withdraw_grace_period(seconds)           // owner only, timelocked; default 30 days, 0 = freeze on revoke
+withdraw_grace_period() -> u64
+exit_deadline(address) -> Option<u64>
+is_frozen(address) -> bool
+```
+
+While enforcement is on and the owner is off the allowlist:
+
+- **Before the deadline** `withdraw`/`redeem` work, and the deposit lock is
+  skipped so the window is always usable.
+- **From the deadline** they fail with `16 ExitWindowClosed`, and
+  `max_withdraw`/`max_redeem` return 0. The shares stay in the vault and
+  keep earning. There is no forced redemption: paying out to a sanctioned
+  address is the wrong move.
+
+Repeating `disallow_depositor` never moves an existing deadline. An address
+revoked before this upgrade has no deadline, and so stays free to exit,
+until it is revoked again. Deadlines do not bind while enforcement is off,
+so **turning enforcement on makes every past deadline bind at once.** A pause
+or thin liquidity can eat into the window; `extend_exit_deadline` is the
+remedy. `17 InvalidExitDeadline` rejects an extension that is not later
+than the current deadline, or for an address with none.
+
+Events: `exit_deadline_set {account (topic), deadline, frozen}`,
+`exit_deadline_cleared {account (topic)}`,
+`withdraw_grace_period_updated {old_period, new_period}`.
+
 `pkg/stellar/soroban/compliance.go` is the Go side:
 `Service.AllowDepositor`/`DisallowDepositor` sign with the compliance role
 key specifically (`requireComplianceRole` — fails loudly rather than
@@ -237,9 +277,16 @@ codebase (`pkg/services/mpesapoller`, `pkg/services/vaultwatch`).
 ```
 processAllows()   addresses WHERE status=approved AND onchain_state=pending
                    → AllowDepositor() → SetOnchainState(approved)
-processRevokes()  addresses WHERE revoked_at IS NOT NULL AND onchain_state != revoked
-                   → DisallowDepositor() → SetOnchainState(revoked)
+processRevokes()  addresses WHERE revoked_at IS NOT NULL AND frozen_at IS NULL
+                         AND onchain_state != revoked
+                   → DisallowDepositor() → SetOnchainState(revoked) → read exit_deadline back
+processFreezes()  addresses WHERE frozen_at IS NOT NULL AND onchain_state != frozen
+                   → FreezeDepositor() → SetOnchainState(frozen) → read exit_deadline back
 ```
+
+`FreezeAddress` records a freeze intent and also sets `revoked_*` if empty.
+`ApproveAddress` clears both the revoke and the freeze intent, so a
+re-approved address is not revoked again on the next tick.
 
 A failed submission leaves the row exactly where it was, retried next tick.
 `AllowList::allow_user` is idempotent on the contract side, so a database
@@ -273,18 +320,30 @@ than quietly still showing a stale "approved" badge.
 
 ## Canary: `pkg/services/vaultwatch.Watcher`
 
-Walks the vault contract's Soroban events (deposit, mint, transfer) on a
-cadence and, for every participant address, checks `IsAllowed` against the
-chain directly. **It is a canary, not a second enforcer** — once the
+Walks the vault contract's Soroban events on a cadence. For deposit, mint
+and transfer events it checks every participant with `IsAllowed` against the
+chain directly. Allow and disallow events are not checked: their address
+changed membership by design. **It is a canary, not a second enforcer** — once the
 contract's own gating is live, an unallowlisted address participating in an
 event should be *impossible*; a mismatch here means the gate itself broke
 (a bug, a bad upgrade, a misconfiguration), which is why a mismatch is
 logged at `Error` level rather than silently corrected. Same
 window-retry-on-failure cursor pattern as the M-Pesa Pull sweep.
 
+It also follows the exit grace period:
+
+- `exit_deadline_set`/`exit_deadline_cleared` events are mirrored into
+  `counterparty_addresses.exit_deadline`, which covers deadlines set by hand.
+- A `withdraw` that lands at or after the owner's deadline, while enforcement
+  is on and the owner is off the allowlist, raises the page alert
+  `Frozen depositor withdrew`. The contract should make that impossible.
+- Each tick it raises the digest alert `Depositor exit window closing` once
+  when a deadline comes within 7 days and once within 1 day, nearest first,
+  so ops can contact the counterparty or extend.
+
 ## Admin UI
 
-`microvault-credit/internal/admin` (Fiber + templ + HTMX), extending the
+The credit engine's admin process (Fiber + templ + HTMX), extending the
 existing shape rather than a new bring-up. Three screens:
 
 - **Counterparties** (`handlers/counterparties.go`) — list with a
@@ -321,28 +380,44 @@ but with only a static flash message, never dynamic text, in the URL.
 | `EllipticAPIKey` / `EllipticAPISecret` | Required for the client to function at all |
 | `EllipticBaseURL` | Overrides the client default; tests point it at a stub |
 | `ScreeningValidity` | How long an approval stays current; defaults to 90 days |
-| `ComplianceRoleSecretKey` | Signs `allow_depositor`/`disallow_depositor` — deliberately distinct from the admin/treasury keys, held only by the credit backend's `OnchainWriter` |
+| `ComplianceRoleSecretKey` | Signs `allow_depositor`/`disallow_depositor`/`freeze_depositor`/`extend_exit_deadline` — deliberately distinct from the admin/treasury keys, held only by the credit backend's `OnchainWriter` |
 | `OnchainWriterInterval` | Defaults to 1 minute (fast path) |
 | `RescreenSweepInterval` | Defaults to 1 hour |
+| `ScreeningProviders` | `COMPLIANCE_SCREENING_PROVIDERS`: `elliptic` (default), `merkle`, `didit`, or a comma list such as `elliptic,merkle` where the stricter verdict wins. A listed provider without its key fails startup; `didit` is refused because Didit's screening does not support Stellar. This is the boot default: once a change is approved in the portal (Lenders → Providers), the latest approved choice applies instead |
+| `MerkleAPIKey` / `MerkleBaseURL` | Merkle Science Compass workspace key (Stellar is blockchain code `13`) |
+| `MerkleReviewLevel` / `MerkleRejectLevel` | Compass `risk_level` cut points, 1–5; both unset sends every scored address to review |
+| `MerkleWebhookSecret` | `MERKLE_WEBHOOK_SECRET`: the Webhook Secret Key set on the Compass webhook for `POST /api/v1/webhooks/merkle`, sent by Compass in `X-WEBHOOK-KEY`; unset answers 503 |
+| `DiditAPIKey` / `DiditBaseURL` / `DiditKYBWorkflowID` | Didit lender KYB; KYB is on only when both the key and the workflow id are set |
+| `DiditWebhookSecret` | `secret_shared_key` of the Didit webhook destination for `POST /api/v1/webhooks/didit` |
+| `DiditReviewScore` / `DiditRejectScore` | Didit `risk_score` cut points, 1–100, for when Didit screening supports the vault's chain |
 
 ---
 
-## What's built vs. what the source design describes but isn't wired
+## What's built vs. what is planned but isn't wired
 
 | Capability | Status |
 |---|---|
 | Vault contract allowlist (enforcement + admin/timelocked controls) | Built, tested |
 | Elliptic wallet screening client + verdict policy | Built, tested |
+| Merkle Science address and transaction screening (`pkg/compliance/merkle`) | Built, tested |
+| Provider toggle and combined strictest-verdict screening (`pkg/compliance/screeners`, `Combine`, `CombineTx`) | Built, tested, wired into `cmd/credit` and `cmd/admin` |
+| Deposit transaction screening (`deposit_screenings`, `DepositScreener`, watcher queueing) | Built, tested, wired into `cmd/credit`; a sanctioned deposit pages |
+| Didit lender KYB (sessions, signed webhook at `POST /api/v1/webhooks/didit`, `counterparty_kyb_events`, approval waits for Didit) | Built, tested, wired |
+| Provider monitoring (`monitoring_signals`, `Monitoring`): Compass risk, alert-status and resolution notifications at `POST /api/v1/webhooks/merkle`, and Didit `data.updated` for a lender's KYB session, each queue a rescreen of the named lender addresses | Built, tested, wired into `cmd/credit`. Every rescreen alerts; a rejected one pages. The rescreen can mark an address rejected in the portal, but the on-chain allowlist only changes when a person revokes. Compass does not publish its alert payload, so any Stellar address in the body is matched; a notification naming no screened lender address is kept as `unmatched` and alerted |
+| Screening provider choice in the portal (`screening_provider_settings`, `ScreeningSettings`, `screeners.Switch`) | Built, tested, wired into `cmd/credit` and `cmd/admin`. Compliance proposes with a reason, a different operator approves (the database refuses self-approval), the proposer can withdraw. Both processes re-read the choice every 30 seconds; if it cannot be read they keep the last one, and before the first successful read screening fails rather than guessing. Only providers with credentials are offered |
+| Didit wallet and transaction screening | **Refused for the vault** — Didit's screening has no Stellar network; the client keeps a chain table so support is one entry when Didit adds it |
 | KYB/screening lifecycle service | Built, tested |
 | Three-table persistence, append-only screening history | Built, tested |
 | On-chain writer (allow/disallow tickers) | Built, tested |
 | Rescreen sweep | Built, tested |
 | Detect-and-quarantine watcher | Built, tested |
+| Exit grace period, freeze and extension (contract, Go bindings, writer freeze pass, watcher sync and alerts) | Built, tested |
+| Admin actions for revoke and freeze | **Not built** — `RevokeAddress`/`FreezeAddress` have no caller yet; until the admin UI grows them, sign `disallow_depositor`/`freeze_depositor` by hand and the watcher mirrors the deadline |
 | Admin UI (counterparties, screening queue, screening detail) | Built, tested |
 | Runtime-configurable score thresholds | **Not built** — `Thresholds{}` is hardcoded zero-valued in `cmd/credit/main.go`, so every scored screening lands in `VerdictReview` |
 | Elliptic webhook consumption | **Not wired** — `VerifyWebhook` exists and is tested; no route calls it |
 | Provisional (unscreenable) address rescreen-on-first-deposit trigger | **Not wired** — the vault watcher noticing a first deposit from a provisional address is a designed trigger, not built; today an operator must rescreen manually |
-| Transaction screening (beyond wallet/address screening) | **Not built** — the request shape was unconfirmed against Elliptic's API at design time, and guessing at an external contract was judged worse than not building it |
+| Transaction screening (beyond wallet/address screening) | Built — Elliptic holistic `source_of_funds` analysis and Merkle Science `POST /transactions/`, run on every vault deposit |
 
 ---
 
@@ -350,9 +425,7 @@ but with only a static flash message, never dynamic text, in the URL.
 
 - **Code references** are clickable links to the file (the function name is
   given alongside, since links resolve to the file, not the line). Links
-  into `microvault-credit` point at the sibling credit module, which owns
+  into the credit engine point at the sibling credit module, which owns
   the admin process and the on-chain-writer/rescreen-sweep tickers.
-- **"The source design"** refers to the Elliptic compliance integration doc
-  kept in the knowledge vault (out of repo) — the phased design this module
-  implements. It is not linked directly since it lives outside this
-  repository.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

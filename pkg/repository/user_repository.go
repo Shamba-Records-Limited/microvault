@@ -3,7 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"time"
 
 	"gorm.io/gorm"
@@ -25,6 +25,7 @@ var (
 	ErrFailedToUpdateUser     = errors.New("failed to update user")
 	ErrFailedToDeleteUser     = errors.New("failed to delete user")
 	ErrFailedToRestoreUser    = errors.New("failed to restore user")
+	ErrPINLocked              = errors.New("pin attempts locked")
 )
 
 // UserRepository defines the interface for user data access
@@ -64,6 +65,14 @@ type UserRepository interface {
 	// mobile_number is the final guard against binding a number twice.
 	UpdateMobileNumber(ctx context.Context, userID, mobileNumber string) error
 
+	// ClaimPINAttempt atomically counts one PIN or recovery attempt and sets
+	// pin_locked_until once maxAttempts is reached. It returns ErrPINLocked and
+	// the current lock expiry when the account is already locked.
+	ClaimPINAttempt(ctx context.Context, userID string, maxAttempts int, lockout time.Duration) (int, *time.Time, error)
+
+	// ResetPINAttempts clears pin_attempts and pin_locked_until.
+	ResetPINAttempts(ctx context.Context, userID string) error
+
 	Restore(ctx context.Context, id string) error
 
 	// Delete operations
@@ -92,7 +101,7 @@ func (r *userRepository) Create(ctx context.Context, user *models.User) error {
 	}
 	result := r.db.WithContext(ctx).Create(user)
 	if result.Error != nil {
-		log.Printf("Create: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "Create: database error", slog.Any("error", result.Error))
 		return ErrFailedToCreateUser
 	}
 	return nil
@@ -105,7 +114,7 @@ func (r *userRepository) CreateWithTx(ctx context.Context, tx *gorm.DB, user *mo
 	}
 	result := tx.Create(user)
 	if result.Error != nil {
-		log.Printf("CreateWithTx: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "CreateWithTx: database error", slog.Any("error", result.Error))
 		return ErrFailedToCreateUser
 	}
 	return nil
@@ -123,7 +132,7 @@ func (r *userRepository) GetByID(ctx context.Context, id string) (*models.User, 
 		return nil, ErrUserNotFound
 	}
 	if result.Error != nil {
-		log.Printf("GetByID: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "GetByID: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetUser
 	}
 	return &user, nil
@@ -139,7 +148,7 @@ func (r *userRepository) GetByMobileNumber(ctx context.Context, mobileNumber str
 		return nil, ErrUserNotFound
 	}
 	if result.Error != nil {
-		log.Printf("GetByMobileNumber: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "GetByMobileNumber: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetUser
 	}
 	return &user, nil
@@ -155,7 +164,7 @@ func (r *userRepository) GetByNationalID(ctx context.Context, nationalID string)
 		return nil, ErrUserNotFound
 	}
 	if result.Error != nil {
-		log.Printf("GetByNationalID: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "GetByNationalID: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetUser
 	}
 	return &user, nil
@@ -171,7 +180,7 @@ func (r *userRepository) GetByKYCStatus(ctx context.Context, kycStatus string, l
 		Offset(offset).
 		Find(&users)
 	if result.Error != nil {
-		log.Printf("GetByKYCStatus: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "GetByKYCStatus: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetUsersByKYC
 	}
 	return users, nil
@@ -187,7 +196,7 @@ func (r *userRepository) GetByRole(ctx context.Context, role string, limit, offs
 		Offset(offset).
 		Find(&users)
 	if result.Error != nil {
-		log.Printf("GetByRole: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "GetByRole: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetUsersByRole
 	}
 	return users, nil
@@ -203,7 +212,7 @@ func (r *userRepository) List(ctx context.Context, limit, offset int) ([]*models
 		Offset(offset).
 		Find(&users)
 	if result.Error != nil {
-		log.Printf("List: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "List: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetUsers
 	}
 	return users, nil
@@ -225,7 +234,7 @@ func (r *userRepository) ListFiltered(ctx context.Context, status, kycStatus str
 		Offset(offset).
 		Find(&users)
 	if result.Error != nil {
-		log.Printf("ListFiltered: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "ListFiltered: database error", slog.Any("error", result.Error))
 		return nil, ErrFailedToGetUsers
 	}
 	return users, nil
@@ -242,7 +251,7 @@ func (r *userRepository) CountFiltered(ctx context.Context, status, kycStatus st
 		query = query.Where("kyc_status = ?", kycStatus)
 	}
 	if err := query.Count(&count).Error; err != nil {
-		log.Printf("CountFiltered: database error: %v", err)
+		slog.ErrorContext(ctx, "CountFiltered: database error", slog.Any("error", err))
 		return 0, ErrFailedToCountUsers
 	}
 	return count, nil
@@ -256,7 +265,7 @@ func (r *userRepository) Count(ctx context.Context) (int64, error) {
 		Where("deleted_at IS NULL").
 		Count(&count)
 	if result.Error != nil {
-		log.Printf("Count: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "Count: database error", slog.Any("error", result.Error))
 		return 0, ErrFailedToCountUsers
 	}
 	return count, nil
@@ -270,7 +279,7 @@ func (r *userRepository) CountByKYCStatus(ctx context.Context, kycStatus string)
 		Where("kyc_status = ? AND deleted_at IS NULL", kycStatus).
 		Count(&count)
 	if result.Error != nil {
-		log.Printf("CountByKYCStatus: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "CountByKYCStatus: database error", slog.Any("error", result.Error))
 		return 0, ErrFailedToCountUsers
 	}
 	return count, nil
@@ -284,7 +293,7 @@ func (r *userRepository) CountByRole(ctx context.Context, role string) (int64, e
 		Where("role = ? AND deleted_at IS NULL", role).
 		Count(&count)
 	if result.Error != nil {
-		log.Printf("CountByRole: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "CountByRole: database error", slog.Any("error", result.Error))
 		return 0, ErrFailedToCountUsers
 	}
 	return count, nil
@@ -298,7 +307,7 @@ func (r *userRepository) CountAdmins(ctx context.Context) (int, error) {
 		Where("role = ? AND deleted_at IS NULL", "admin").
 		Count(&count)
 	if result.Error != nil {
-		log.Printf("CountAdmins: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "CountAdmins: database error", slog.Any("error", result.Error))
 		return 0, ErrFailedToCountAdmins
 	}
 	return int(count), nil
@@ -333,8 +342,58 @@ func (r *userRepository) Update(ctx context.Context, user *models.User) error {
 		return ErrUserNotFound
 	}
 	if result.Error != nil {
-		log.Printf("Update: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "Update: database error", slog.Any("error", result.Error))
 		return ErrFailedToUpdateUser
+	}
+	return nil
+}
+
+// ClaimPINAttempt counts one attempt in a single statement. See the interface docs.
+func (r *userRepository) ClaimPINAttempt(ctx context.Context, userID string, maxAttempts int, lockout time.Duration) (int, *time.Time, error) {
+	now := time.Now()
+	var row struct {
+		PinAttempts    int
+		PinLockedUntil *time.Time
+	}
+	result := r.db.WithContext(ctx).Raw(`
+		UPDATE users
+		SET pin_attempts = pin_attempts + 1,
+		    pin_locked_until = CASE WHEN pin_attempts + 1 >= ? THEN CAST(? AS timestamp) ELSE NULL END,
+		    updated_at = ?
+		WHERE id = ? AND deleted_at IS NULL
+		  AND (pin_locked_until IS NULL OR pin_locked_until <= ?)
+		RETURNING pin_attempts, pin_locked_until`,
+		maxAttempts, now.Add(lockout), now, userID, now).Scan(&row)
+	if result.Error != nil {
+		slog.ErrorContext(ctx, "ClaimPINAttempt: database error", slog.Any("error", result.Error))
+		return 0, nil, ErrFailedToUpdateUser
+	}
+	if result.RowsAffected > 0 {
+		return row.PinAttempts, row.PinLockedUntil, nil
+	}
+	user, err := r.GetByID(ctx, userID)
+	if err != nil {
+		return 0, nil, err
+	}
+	return user.PinAttempts, user.PinLockedUntil, ErrPINLocked
+}
+
+// ResetPINAttempts clears the attempt counter and lock. See the interface docs.
+func (r *userRepository) ResetPINAttempts(ctx context.Context, userID string) error {
+	result := r.db.WithContext(ctx).
+		Model(&models.User{}).
+		Where("id = ? AND deleted_at IS NULL", userID).
+		Updates(map[string]interface{}{
+			"pin_attempts":     0,
+			"pin_locked_until": nil,
+			"updated_at":       time.Now(),
+		})
+	if result.Error != nil {
+		slog.ErrorContext(ctx, "ResetPINAttempts: database error", slog.Any("error", result.Error))
+		return ErrFailedToUpdateUser
+	}
+	if result.RowsAffected == 0 {
+		return ErrUserNotFound
 	}
 	return nil
 }
@@ -349,7 +408,7 @@ func (r *userRepository) UpdateMobileNumber(ctx context.Context, userID, mobileN
 			"updated_at":    time.Now(),
 		})
 	if result.Error != nil {
-		log.Printf("UpdateMobileNumber: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "UpdateMobileNumber: database error", slog.Any("error", result.Error))
 		return ErrFailedToUpdateUser
 	}
 	if result.RowsAffected == 0 {
@@ -368,7 +427,7 @@ func (r *userRepository) Restore(ctx context.Context, id string) error {
 		return ErrUserNotFound
 	}
 	if result.Error != nil {
-		log.Printf("Restore: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "Restore: database error", slog.Any("error", result.Error))
 		return ErrFailedToRestoreUser
 	}
 	return nil
@@ -386,7 +445,7 @@ func (r *userRepository) Delete(ctx context.Context, id string) error {
 		return ErrUserNotFound
 	}
 	if result.Error != nil {
-		log.Printf("Delete: database error: %v", result.Error)
+		slog.ErrorContext(ctx, "Delete: database error", slog.Any("error", result.Error))
 		return ErrFailedToDeleteUser
 	}
 	return nil

@@ -64,7 +64,7 @@ Only a subset has a consumer:
 |---|---|---|
 | M-Pesa Express (STK push) | `MpesaCollectionAdapter.Prompt` (credit) + `MpesaSTKLoanDriver` poller (credit) | Wired end to end — loan repayment |
 | C2B v2 (paybill) | `DarajaCallbackController.C2BValidation`/`C2BConfirmation` + `PullSweeper` | Wired end to end — passive loan repayment |
-| C2B Hakikisha | `DarajaHakikishaController` | Wired end to end — account-name resolution for Safaricom's confirmation screen |
+| C2B Hakikisha | `DarajaHakikishaController` | Wired end to end — account-name resolution for Safaricom's confirmation screen. Mounted in `cmd/credit` and `cmd/microvault` once all three `MPESA_HAKIKISHA_*` variables are set. |
 | Pull Transaction | `PullSweeper` (core) | Wired — reconciliation sweep, and the only route to an unmasked payer MSISDN |
 | Account Balance | `BalancePoller` (core) | Wired — ops signal, floor alerts |
 | Mobile Number Validation | `MpesaCollectionAdapter.validateNumber` | Wired, advisory-only — see § Mobile Number Validation |
@@ -80,7 +80,7 @@ Only a subset has a consumer:
 ## Collection: STK push repayment
 
 The dominant repayment path. `MpesaCollectionAdapter.Prompt`
-([`mpesa_collection_adapter.go`](../../../microvault-credit/internal/credit/adapters/mpesa_collection_adapter.go))
+(`mpesa_collection_adapter.go` in the credit engine)
 pushes a prompt via `Client.Express`, then hands the checkout off to a poller
 rather than trusting the callback alone:
 
@@ -118,8 +118,7 @@ STK result code to `{Retryable, Operational, Message}`. An **unmapped**
 code — sandbox-only codes, or genuinely undocumented ones — falls back to
 `{Operational: true, Retryable: true}`, so an unrecognised failure gets the
 same bounded retry budget a known-transient one gets, rather than expiring
-on the very first poll. See the "yellowcard-offramp-webhook-race-2026-09-10.md"
-doc (§3) in the knowledge vault for the incident that shaped this default.
+on the very first poll.
 
 ## Collection: C2B paybill
 
@@ -135,7 +134,10 @@ short reference as the account number. Two Safaricom-pushed callbacks:
   0**, which is Daraja's signal to accept the payment.
 - **Confirmation** (`C2BConfirmation`) — the settled payment, staged into
   `mpesa_transactions` like every other observation. Still not credited
-  from here.
+  from here. `amount_kes` is stored in **minor units** (cents), the same as
+  every other source in that table: the parsed `TransAmountMinor` goes in
+  unchanged. Rows written before 2026-10-06 were divided by 100 and need a
+  one-time ×100 backfill.
 
 `MpesaConfig.ReferencePrefix` must equal `PaymentsConfig.LoanReferencePrefix`
 — both load from the same `LOAN_REFERENCE_PREFIX` variable, since the
@@ -242,7 +244,7 @@ rather than a stub pretending to be wired:
 
 All five share the same `AsyncURLs`-population responsibility Account
 Balance had before it was fixed (`AccountBalanceRequest.URLs` was empty for
-every call until 2026-09-11 — see the vault doc referenced above). Anyone
+every call until 2026-09-11). Anyone
 wiring up B2C, B2B, Reversal or Transaction Status should build the request
 with `MpesaConfig.DarajaCallbackURL(...)` from the start.
 
@@ -251,7 +253,7 @@ with `MpesaConfig.DarajaCallbackURL(...)` from the start.
 `MpesaConfig.SettlementMode` decides how KES collected on the paybill
 becomes USDC. `"otc"` — the only implemented mode — means a desk converts
 the float and deposits USDC to treasury by hand;
-[`cmd/mpesa-settle`](../../../microvault-credit/cmd/mpesa-settle) then
+the credit engine's `mpesa-settle` command then
 executes the on-chain `repay_for` leg once that's confirmed out-of-band.
 Amount and borrower address come from the loan row, never a command-line
 argument, since this command moves real money on-chain. `"provider_sweep"`
@@ -269,6 +271,13 @@ segment:
 {CallbackBaseURL}/api/v1/callbacks/daraja/{CallbackSlug}/{route}
 ```
 
+The slug is not part of the registered route. The group is mounted at
+`/callbacks/daraja/:slug`, and `requireSlug` compares the parameter in
+constant time, answering 404 on a mismatch. The route template that request
+logs, spans and metrics record is therefore `/callbacks/daraja/:slug/...`,
+and the tracing middleware overwrites `url.path`/`url.full` with it, so the
+secret never reaches OpenObserve.
+
 `DarajaCallbackController.Register` mounts `stk/result`, `c2b/validation`,
 `c2b/confirmation`, `status/{result,timeout}`, `balance/{result,timeout}`,
 `reversal/{result,timeout}`; `DarajaHakikishaController.Register` mounts
@@ -282,7 +291,12 @@ Two independent layers gate an inbound request, neither alone sufficient:
    `MpesaConfig.CallbackAllowedCIDRs` (Safaricom's published egress range).
    Log-only when unset in development; a boot-time misconfiguration in
    production (empty list) fails closed with a 403 on every callback rather
-   than accepting from anywhere.
+   than accepting from anywhere. The caller's IP comes from
+   `middleware.ClientIP`: the TCP peer, or the **rightmost** parsed
+   `X-Forwarded-For` hop when the peer is in `TRUSTED_PROXY_CIDRS`. Behind
+   OutRay, which shares the credit container's network, that is
+   `127.0.0.1/32`, the compose default. It is only sound if OutRay appends
+   the real caller as the last hop; verify that live before relying on it.
 2. **The unguessable slug itself** — Daraja signs nothing, so this and the
    IP allowlist are the only things making a forged callback hard to send.
 
@@ -314,13 +328,20 @@ moving real money is not.
 
 ## Configuration reference
 
+Daraja is optional. With `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET`
+unset, neither server validates the rest of `MpesaConfig`, mounts the Daraja
+or Hakikisha routes, or shows the paybill line, and the credit service starts
+no Daraja client, prompt or worker. Setting only one of the pair is a boot
+error. M-Pesa repayments can then come through a ramp instead
+(`REPAYMENT_RAIL=chipper`; see [`docs/onramp/chipper.md`](../onramp/chipper.md)).
+
 `MpesaConfig` ([`pkg/config/config.go`](../../pkg/config/config.go)) fields
 worth knowing beyond their doc comments:
 
 | Field | Env var pattern | Notes |
 |---|---|---|
 | `CollectionShortcode` / `DisbursementShortcode` | — | Split because the two products can sit on separate shortcodes; setting both equal is valid when one shortcode carries both |
-| `STKPollInterval` | `MPESA_STK_POLL_INTERVAL` | **Seconds** — parsed as a `time.Duration` via the standard `<n>s`/`<n>m` suffix, not a bare integer of minutes |
+| `STKPollInterval` | `MPESA_STK_POLL_INTERVAL` | A bare positive integer of **seconds** (`envSeconds`); a `30s`-style suffix is rejected at boot |
 | `STKMaxAttempts` | `MPESA_STK_MAX_ATTEMPTS` | Poll rounds, not borrower-visible time; defaults to 3 |
 | `PromptAmountKES` | `MPESA_PROMPT_AMOUNT_KES` | Sandbox-only override; a boot error in production |
 | `SettlementMode` | `MPESA_SETTLEMENT_MODE` | `"otc"` only; `"provider_sweep"` is named but rejected everywhere |
@@ -337,5 +358,7 @@ worth knowing beyond their doc comments:
   cents) — Daraja's own constraint, not this codebase's choice.
 - **Code references** are clickable links to the file (the function name is
   given alongside, since links resolve to the file, not the line). Links
-  into `microvault-credit` point at the sibling credit module, which owns
+  into the credit engine point at the sibling credit module, which owns
   the loan database and the actual STK/collection consumer.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

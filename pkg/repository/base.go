@@ -19,6 +19,10 @@ type Repositories struct {
 	AirtelSummaryCursor AirtelSummaryCursorRepository
 	VaultWatchCursor    VaultWatchCursorRepository
 	Counterparty        CounterpartyRepository
+	KYB                 KYBRepository
+	DepositScreening    DepositScreeningRepository
+	MonitoringSignal    MonitoringSignalRepository
+	ScreeningSetting    ScreeningSettingRepository
 }
 
 func NewRepositories(db *gorm.DB) (*Repositories, error) {
@@ -80,6 +84,22 @@ func NewRepositories(db *gorm.DB) (*Repositories, error) {
 	if err != nil {
 		return nil, err
 	}
+	kyb, err := NewKYBRepository(db)
+	if err != nil {
+		return nil, err
+	}
+	depositScreening, err := NewDepositScreeningRepository(db)
+	if err != nil {
+		return nil, err
+	}
+	monitoringSignal, err := NewMonitoringSignalRepository(db)
+	if err != nil {
+		return nil, err
+	}
+	screeningSetting, err := NewScreeningSettingRepository(db)
+	if err != nil {
+		return nil, err
+	}
 
 	return &Repositories{
 		// Core repositories
@@ -94,5 +114,9 @@ func NewRepositories(db *gorm.DB) (*Repositories, error) {
 		AirtelSummaryCursor: airtelSummaryCursor,
 		VaultWatchCursor:    vaultWatchCursor,
 		Counterparty:        counterparty,
+		KYB:                 kyb,
+		DepositScreening:    depositScreening,
+		MonitoringSignal:    monitoringSignal,
+		ScreeningSetting:    screeningSetting,
 	}, nil
 }

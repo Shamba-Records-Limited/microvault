@@ -1,15 +1,15 @@
 package controllers
 
 import (
-	"fmt"
 	"log/slog"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/samber/lo"
 	"gorm.io/datatypes"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/config"
+	"github.com/Shamba-Records-Limited/microvault/pkg/middleware"
 	"github.com/Shamba-Records-Limited/microvault/pkg/models"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/airtel"
 	"github.com/Shamba-Records-Limited/microvault/pkg/repository"
@@ -61,24 +61,24 @@ func NewAirtelCallbackController(repo repository.AirtelTransactionRepository, cf
 // expected state in development and a misconfiguration in production. The
 // rule matches the Daraja controller's, including failing closed rather than
 // defaulting permissive.
-func (ctrl *AirtelCallbackController) allowedCIDR(c *fiber.Ctx) error {
+func (ctrl *AirtelCallbackController) allowedCIDR(c fiber.Ctx) error {
 	if len(ctrl.config.CallbackAllowedCIDRs) == 0 {
 		if ctrl.serverEnv == "production" {
-			ctrl.logger.Warn("rejecting airtel callback: no CIDR allowlist configured in production",
-				"path", c.Path())
+			ctrl.logger.WarnContext(c.Context(), "rejecting airtel callback: no CIDR allowlist configured in production",
+				"route", c.Route().Path)
 			return fiber.NewError(fiber.StatusForbidden, "callback allowlist not configured")
 		}
 		return nil
 	}
 
-	clientIP := c.IP()
+	clientIP := middleware.ClientIP(c)
 	for _, cidr := range ctrl.config.CallbackAllowedCIDRs {
 		if cidrMatch(clientIP, cidr) {
 			return nil
 		}
 	}
-	ctrl.logger.Warn("rejecting airtel callback: source not in the allowlist",
-		"path", c.Path(), "client_ip", clientIP, "x_forwarded_for", c.Get(fiber.HeaderXForwardedFor),
+	ctrl.logger.WarnContext(c.Context(), "rejecting airtel callback: source not in the allowlist",
+		"route", c.Route().Path, "client_ip", clientIP, "x_forwarded_for", c.Get(fiber.HeaderXForwardedFor),
 		"allowed_cidrs", ctrl.config.CallbackAllowedCIDRs)
 	return fiber.NewError(fiber.StatusForbidden, "source not permitted")
 }
@@ -96,7 +96,7 @@ func (ctrl *AirtelCallbackController) allowedCIDR(c *fiber.Ctx) error {
 // @Failure 403 {object} fiber.Error "Source not permitted, or the hash did not verify"
 // @Failure 500 {object} fiber.Error "Failed to record the observation"
 // @Router /api/v1/callbacks/airtel/{slug}/collection [post]
-func (ctrl *AirtelCallbackController) CollectionCallback(c *fiber.Ctx) error {
+func (ctrl *AirtelCallbackController) CollectionCallback(c fiber.Ctx) error {
 	if err := ctrl.allowedCIDR(c); err != nil {
 		return err
 	}
@@ -104,6 +104,7 @@ func (ctrl *AirtelCallbackController) CollectionCallback(c *fiber.Ctx) error {
 	body := c.Body()
 	callback, err := airtel.ParseCallback(body)
 	if err != nil {
+		middleware.NoteError(c, err)
 		return fiber.NewError(fiber.StatusBadRequest, "could not decode the callback")
 	}
 
@@ -131,7 +132,8 @@ func (ctrl *AirtelCallbackController) CollectionCallback(c *fiber.Ctx) error {
 		tx.AirtelMoneyID = lo.ToPtr(callback.Transaction.AirtelMoneyID)
 	}
 
-	if err := ctrl.repo.RecordCallback(c.UserContext(), &tx); err != nil {
+	if err := ctrl.repo.RecordCallback(c.Context(), &tx); err != nil {
+		middleware.NoteError(c, err)
 		return fiber.NewError(fiber.StatusInternalServerError, "could not record the observation")
 	}
 	return c.SendStatus(fiber.StatusOK)
@@ -180,6 +182,6 @@ func (ctrl *AirtelCallbackController) enquiryDelay() time.Duration {
 // Register mounts the callback route. The slug is the unguessable path
 // segment; the route hangs under it so the path cannot be enumerated.
 func (ctrl *AirtelCallbackController) Register(app fiber.Router) {
-	group := app.Group(fmt.Sprintf("/callbacks/airtel/%s", ctrl.config.CallbackSlug))
-	group.Post("/collection", ctrl.CollectionCallback)
+	group := app.Group("/callbacks/airtel/:slug")
+	group.Post("/collection", requireSlug(ctrl.config.CallbackSlug), ctrl.CollectionCallback)
 }

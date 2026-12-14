@@ -4,14 +4,20 @@ package mgpoller
 
 import (
 	"context"
+	"database/sql"
 	"log/slog"
-	"sync"
 	"time"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
+	"github.com/Shamba-Records-Limited/microvault/pkg/contracts"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/moneygram"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/offramp"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/stellaranchor"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/rpc"
+
+	"github.com/samber/oops"
+
+	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
 )
 
 // LoanRecord is the projection of a loan row the poller needs to drive
@@ -21,6 +27,7 @@ import (
 // where ramp_provider="moneygram" and disbursement_status is in the active set.
 type LoanRecord struct {
 	LoanID               string
+	LoanReference        string
 	SequenceID           string  // = loans.ramp_sequence_id
 	MoneyGramTxID        string  // = loans.ramp_request_id
 	ChildAccountIndex    uint32  // for SEP-10 memo re-derivation
@@ -30,6 +37,10 @@ type LoanRecord struct {
 	DisbursementStatus   string
 	PhoneNumber          string
 	UserID               string
+	// RefundWaitPolls counts the ticks spent waiting for MoneyGram to publish
+	// the payments of a declared refund. Stored on the loan, so a restart or
+	// a new worker leader carries on counting.
+	RefundWaitPolls int
 }
 
 // LoanFetcher retrieves active MoneyGram cash-pickup loans for the poller
@@ -66,6 +77,10 @@ type LoanRecorder interface {
 	// principal we originally sent. Written before the vault repay so a crash
 	// mid-repay leaves evidence of what came back.
 	RecordRefund(ctx context.Context, loanID string, refund RefundRecord) error
+
+	// RecordRefundWait stores how many ticks the loan has waited for refund
+	// payments; zero clears it once they appear.
+	RecordRefundWait(ctx context.Context, loanID string, polls int) error
 }
 
 // RefundRecord is the settled outcome of a MoneyGram refund.
@@ -97,38 +112,9 @@ type PaymentVerifier interface {
 	PaymentsTo(ctx context.Context, txHash, destination, assetCode, assetIssuer string) ([]rpc.Payment, error)
 }
 
-// DisbursementUpdater drives terminal state transitions and user
-// notifications. The lending module's disbursement-status adapter already
-// implements this for the YC flow; the same impl is reused here.
-type DisbursementUpdater interface {
-	UpdateDisbursementStatus(sequenceID string, status string) error
-	NotifyDisbursementComplete(sequenceID string) error
-	NotifyDisbursementFailed(sequenceID string) error
-
-	// NotifyCashPickupReady tells the borrower their cash is collectable and
-	// quotes the MG reference number. Sent once, when MG reports
-	// pending_user_transfer_complete.
-	NotifyCashPickupReady(sequenceID string) error
-
-	// NotifyRefundReceived tells the borrower their cash pickup was cancelled
-	// and the funds returned. Distinct from NotifyDisbursementFailed because
-	// the usual cause is the borrower cancelling in MoneyGram's own UI,
-	// sometimes by mistake — the message has to say they can request again.
-	NotifyRefundReceived(sequenceID string) error
-
-	RepayVault(sequenceID string) error
-
-	// RepayVaultAmount repays an explicit stroop amount rather than the loan
-	// principal. Used for refunds, where MG may return less than we sent and
-	// repaying the full principal would overdraw the treasury.
-	RepayVaultAmount(sequenceID string, amountStroops int64) error
-}
-
-// AlertService is the same interface used by the YC refund poller —
-// receives ops alerts when something needs human attention. Optional.
-type AlertService interface {
-	AlertOps(subject, message string) error
-}
+// AlertService receives ops alerts when something needs human attention.
+// Optional; see alerts.Raise.
+type AlertService = alerts.Service
 
 // PollerConfig configures cadence and drift detection.
 type PollerConfig struct {
@@ -199,6 +185,8 @@ type PollerConfig struct {
 	DepositVaultRetryBackoff time.Duration
 }
 
+const maxWithdrawalPollInterval = payoutSendWindow / 3
+
 // Deposit-side defaults, named so reschedule can fall back to one without
 // reaching for a literal.
 const (
@@ -263,17 +251,12 @@ type Poller struct {
 	client       *moneygram.Client
 	fetcher      LoanFetcher
 	recorder     LoanRecorder
-	disbursement DisbursementUpdater
+	disbursement contracts.DisbursementUpdater
 	treasury     offramp.TreasuryTransfer
 	verifier     PaymentVerifier
 	alerts       AlertService
 	cfg          PollerConfig
 	logger       *slog.Logger
-
-	// refundWaits counts consecutive ticks a loan has spent waiting for MG to
-	// publish refund payments. Guarded because Start runs in its own goroutine.
-	refundWaitMu sync.Mutex
-	refundWaits  map[string]int
 
 	// runner supplies the ticker and batching. Poller is its Driver.
 	runner *Runner[LoanRecord]
@@ -286,12 +269,14 @@ type PollerDeps struct {
 	Client       *moneygram.Client
 	Fetcher      LoanFetcher
 	Recorder     LoanRecorder
-	Disbursement DisbursementUpdater
+	Disbursement contracts.DisbursementUpdater
 	Treasury     offramp.TreasuryTransfer
 	Verifier     PaymentVerifier
 	Alerts       AlertService
 	Config       PollerConfig
 	Logger       *slog.Logger
+	// DB gates each tick on an advisory lock; see RunnerDeps.DB. Optional.
+	DB *sql.DB
 }
 
 // NewPoller validates the dependencies and returns a Poller.
@@ -314,6 +299,12 @@ func NewPoller(deps PollerDeps) (*Poller, error) {
 
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 30 * time.Second
+	}
+	if cfg.PollInterval > maxWithdrawalPollInterval {
+		return nil, oops.In(errDomain).Code(pkgErrors.CodeInvalidConfig).
+			With(pkgErrors.AttrDirection, direction).
+			With("poll_interval", cfg.PollInterval).With("max", maxWithdrawalPollInterval).
+			Errorf("poll interval leaves too little of MoneyGram's payout send window")
 	}
 	if cfg.MaxBatch <= 0 {
 		cfg.MaxBatch = 100
@@ -343,17 +334,19 @@ func NewPoller(deps PollerDeps) (*Poller, error) {
 		verifier:     deps.Verifier,
 		alerts:       deps.Alerts,
 		cfg:          cfg,
-		refundWaits:  make(map[string]int),
 		logger:       logger.With("component", "mgpoller"),
 	}
 	// Two-step because the runner's Driver is the Poller itself.
 	p.runner = NewRunner(RunnerDeps[LoanRecord]{
-		Direction: direction,
-		Interval:  cfg.PollInterval,
-		MaxBatch:  cfg.MaxBatch,
-		Fetcher:   FetchFunc[LoanRecord](fetcher.GetActiveMoneyGramLoans),
-		Driver:    p,
-		Logger:    p.logger,
+		Direction:     direction,
+		Interval:      cfg.PollInterval,
+		MaxBatch:      cfg.MaxBatch,
+		Fetcher:       FetchFunc[LoanRecord](fetcher.GetActiveMoneyGramLoans),
+		Driver:        p,
+		Logger:        p.logger,
+		DB:            deps.DB,
+		LoanID:        func(r LoanRecord) string { return r.LoanID },
+		LoanReference: func(r LoanRecord) string { return r.LoanReference },
 	})
 	return p, nil
 }
@@ -368,6 +361,6 @@ func (p *Poller) poll(ctx context.Context) { p.runner.poll(ctx) }
 // withdrawal.go; this is the name the runner calls it by.
 func (p *Poller) Drive(ctx context.Context, rec LoanRecord) { p.driveLoan(ctx, rec) }
 
-func (p *Poller) alertOps(subject, message string) {
-	alertOps(p.alerts, p.logger, subject, message)
+func (p *Poller) alertOps(ctx context.Context, subject, message string) {
+	alerts.Raise(ctx, p.alerts, p.logger, subject, message)
 }

@@ -4,23 +4,49 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
+	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
+
 	"github.com/Shamba-Records-Limited/microvault/pkg/contracts"
 	"github.com/Shamba-Records-Limited/microvault/pkg/notifications"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/moneygram"
 	"github.com/Shamba-Records-Limited/microvault/pkg/phone"
+	"github.com/Shamba-Records-Limited/microvault/pkg/pilot"
 	pinPkg "github.com/Shamba-Records-Limited/microvault/pkg/pin"
 
 	"github.com/samber/oops"
 
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
 )
+
+// dialStringMismatchSubject is the ops alert raised when the gateway's
+// service code differs from the configured dial string.
+const dialStringMismatchSubject = "USSD dial string mismatch"
+
+// checkDialString alerts once per observed service code that differs from the
+// configured dial string, since SMS copy would then send borrowers to a code
+// that does not reach this deployment.
+func (h *USSDHandler) checkDialString(ctx context.Context, serviceCode string) {
+	observed := strings.TrimSpace(serviceCode)
+	if h.dialString == "" || observed == "" || observed == h.dialString {
+		return
+	}
+	if _, seen := h.dialMismatchSeen.LoadOrStore(observed, struct{}{}); seen {
+		return
+	}
+	alerts.Raise(ctx, h.alerts, nil, dialStringMismatchSubject,
+		fmt.Sprintf("USSD session arrived on %s but USSD_DIAL_STRING is %s; SMS copy tells borrowers to dial the configured code.", observed, h.dialString))
+}
 
 // ussdErr starts an error builder for USSD work.
 func ussdErr(op string, session *Session) oops.OopsErrorBuilder {
@@ -112,18 +138,42 @@ type HandlerDeps struct {
 
 	// RepayPaybill is the mobile-money paybill number shown on the repay
 	// screens — the configured M-Pesa collection shortcode. Blank hides the
-	// mobile-money option entirely.
+	// paybill line; mobile money is still offered when a prompt rail is.
 	RepayPaybill string
 
 	// MpesaPrompter enables the STK prompt rail when the loan service
 	// satisfies RepaymentPrompter.
 	MpesaPrompter bool
 
+	// PromptFee estimates the fee a prompt rail's collector adds, shown in the
+	// repay menu before the borrower picks it. Nil shows no fee.
+	PromptFee PromptFeeEstimate
+
 	// AirtelPrompter enables the Airtel Money prompt rail when the loan
 	// service satisfies CarrierRepaymentPrompter. Separate from
 	// MpesaPrompter because the rails are enabled by separate integrations
 	// and either can be live without the other.
 	AirtelPrompter bool
+
+	// DialString is the configured USSD_DIAL_STRING that SMS copy tells
+	// borrowers to dial. A session arriving on a different service code
+	// raises an ops alert once per observed code. Blank disables the check.
+	DialString string
+
+	// Alerts receives the dial-string mismatch alert.
+	Alerts alerts.Service
+
+	// PilotGate restricts registration and access to approved pilot users.
+	// nil leaves both open.
+	PilotGate pilot.Gate
+
+	// DisableMobileMoneyBorrow drops mobile money as a loan payout rail, so
+	// new loans go straight to cash pickup.
+	DisableMobileMoneyBorrow bool
+
+	// AskCreditConsent adds a screen after the national ID asking whether the
+	// user agrees to share their details with the credit partner.
+	AskCreditConsent bool
 }
 
 // NewUSSDHandler builds the handler.
@@ -148,6 +198,13 @@ func NewUSSDHandler(deps HandlerDeps) *USSDHandler {
 		repayPaybill:    deps.RepayPaybill,
 		mpesaPromptOn:   deps.MpesaPrompter,
 		airtelPromptOn:  deps.AirtelPrompter,
+		promptFee:       deps.PromptFee,
+		dialString:      strings.TrimSpace(deps.DialString),
+		alerts:          deps.Alerts,
+
+		pilotGate:            deps.PilotGate,
+		mobileMoneyBorrowOff: deps.DisableMobileMoneyBorrow,
+		askCreditConsent:     deps.AskCreditConsent,
 	}
 	if deps.MpesaPrompter {
 		h.mpesaPrompter, _ = deps.LoanService.(RepaymentPrompter)
@@ -160,17 +217,25 @@ func NewUSSDHandler(deps HandlerDeps) *USSDHandler {
 
 // HandleRequest handles a USSD request
 func (h *USSDHandler) HandleRequest(ctx context.Context, sessionID, phoneNumber, serviceCode, networkCode, input string) (string, error) {
+	ctx = logging.With(ctx, slog.String("session_id", sessionID))
+
 	// Get or create session
 	session, err := h.sessionManager.GetOrCreateSession(ctx, sessionID, phoneNumber, serviceCode, networkCode)
 	if err != nil {
 		return h.formatError("en", "session_expired"), nil
 	}
 
-	log.Printf("USSD Session - ID: %s, ServiceCode: %s, NetworkCode: %s, Phone: %s, CurrentMenu: %s, Input: %s",
-		sessionID, serviceCode, networkCode, phone.Redact(phoneNumber), session.CurrentMenu, safeInput(session.CurrentMenu, input))
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.String("ussd.session_id", sessionID), attribute.String("ussd.menu", session.CurrentMenu))
+	if session.UserID != "" {
+		span.SetAttributes(attribute.String(pkgErrors.AttrUserID, session.UserID))
+	}
+
+	slog.InfoContext(ctx, "ussd session step", slog.String("service_code", serviceCode), slog.String("network_code", networkCode), slog.String("phone_number", phone.Redact(phoneNumber)), slog.String("current_menu", session.CurrentMenu), slog.String("input", safeInput(session.CurrentMenu, input)))
 
 	// Handle empty input (first request)
 	if input == "" {
+		h.checkDialString(ctx, serviceCode)
 		return h.handleInitialRequest(ctx, session)
 	}
 
@@ -188,10 +253,12 @@ func (h *USSDHandler) handleInitialRequest(ctx context.Context, session *Session
 	// Check if user is registered
 	user, _, err := h.userService.GetUserWithAccounts(ctx, session.PhoneNumber)
 	if err != nil || user == nil {
+		if body, stop := h.pilotPhoneGate(ctx, session); stop {
+			return body, nil
+		}
 		// New user — choose language first, then register in that language.
 		session.CurrentMenu = "language_select"
 		if err := h.sessionManager.SaveSession(ctx, session); err != nil {
-			log.Printf("ERROR: Failed to save session before language select: %v", err)
 			return "", sessionSaveErr(session, err)
 		}
 		return h.showLanguageMenu(session)
@@ -204,6 +271,10 @@ func (h *USSDHandler) handleInitialRequest(ctx context.Context, session *Session
 		if id, ok := userMap["id"].(string); ok {
 			session.UserID = id
 		}
+	}
+
+	if body, stop := h.pilotUserGate(ctx, session); stop {
+		return body, nil
 	}
 
 	// Self-heal: a registered user with no PIN can't use the account and would
@@ -255,6 +326,8 @@ func (h *USSDHandler) handleMenuInput(ctx context.Context, session *Session, inp
 		return h.handleRegistration(ctx, session, input)
 	case "register_national_id":
 		return h.handleRegistrationNationalID(ctx, session, input)
+	case "register_consent":
+		return h.handleRegistrationConsent(ctx, session, input)
 	case "my_details":
 		return h.handleMyDetails(ctx, session, input)
 	case "bio_edit":
@@ -309,10 +382,14 @@ func (h *USSDHandler) handleMenuInput(ctx context.Context, session *Session, inp
 		return h.handlePINRecoveryConfirm(ctx, session, input)
 
 	// Loan flow
+	case "loan_product":
+		return h.handleLoanProduct(ctx, session, input)
 	case "request_loan", "loan_amount":
 		return h.handleLoanAmount(ctx, session, input)
 	case "payout_method":
 		return h.handlePayoutMethod(ctx, session, input)
+	case "loan_terms":
+		return h.handleLoanTerms(ctx, session, input)
 	case "loan_confirm":
 		return h.handleLoanConfirm(ctx, session, input)
 	case "my_loans":
@@ -333,11 +410,17 @@ func (h *USSDHandler) handleMenuInput(ctx context.Context, session *Session, inp
 func (h *USSDHandler) handleMainMenu(ctx context.Context, session *Session, input string) (string, error) {
 	switch input {
 	case "1": // Request Loan
-		session.CurrentMenu = "request_loan"
-		if err := h.sessionManager.SaveSession(ctx, session); err != nil {
-			return "", sessionSaveErr(session, err)
+		if h.loanService != nil {
+			outstanding, err := h.loanService.HasOutstandingLoan(ctx, session.UserID)
+			if err != nil {
+				slog.ErrorContext(ctx, "outstanding loan check failed", slog.String("user_id", session.UserID), slog.Any("error", err))
+				return h.formatError(session.Language, "error"), nil
+			}
+			if outstanding {
+				return h.formatResponse(session.Language, "END", "loan_outstanding"), nil
+			}
 		}
-		return h.showLoanAmountMenu(session)
+		return h.startBorrow(ctx, session)
 	case "2": // Repay Loan
 		// No PIN gate. Nothing leaves the borrower's wallet as a result of
 		// this session — the cash rail is paid at an agent counter and the
@@ -418,7 +501,7 @@ func (h *USSDHandler) handleLanguageSelect(ctx context.Context, session *Session
 
 // handleRegistration handles user registration
 func (h *USSDHandler) handleRegistration(ctx context.Context, session *Session, input string) (string, error) {
-	log.Printf("handleRegistration called - SessionID: %s", session.SessionID)
+	slog.InfoContext(ctx, "handleRegistration called - SessionID", slog.String("session_id", session.SessionID))
 
 	// Store name (required).
 	fullName := strings.TrimSpace(input)
@@ -433,14 +516,14 @@ func (h *USSDHandler) handleRegistration(ctx context.Context, session *Session, 
 		return "", sessionSaveErr(session, err)
 	}
 
-	log.Printf("Registration - stored full_name, updated CurrentMenu to: register_national_id")
+	slog.InfoContext(ctx, "Registration - stored full_name, updated CurrentMenu to: register_national_id")
 
 	return h.conWithNav(session, "register_national_id", "reg_enter_national_id"), nil
 }
 
 // handleRegistrationNationalID stores the (required) national ID and advances
 // straight to PIN creation. Bio and security questions are deferred to the
-// account menu (see ussd-registration-redesign) to keep the flow inside the
+// account menu to keep the flow inside the
 // USSD session budget. Nothing is persisted until the PIN is confirmed, so a
 // dropped session leaves no half-registered account.
 func (h *USSDHandler) handleRegistrationNationalID(ctx context.Context, session *Session, input string) (string, error) {
@@ -449,11 +532,15 @@ func (h *USSDHandler) handleRegistrationNationalID(ctx context.Context, session 
 		return h.conNav(session, "reg_national_id_required"), nil
 	}
 
+	if body, stop, err := h.pilotIDGate(ctx, session, nationalID); stop || err != nil {
+		return body, err
+	}
+
 	// Reject an already-registered national ID up front, before the user spends
 	// the rest of the session on a PIN. Re-prompt (CON) so a mistyped digit can
 	// be corrected. The DB unique constraint remains the real guard.
 	if taken, err := h.userService.NationalIDExists(ctx, nationalID); err != nil {
-		log.Printf("handleRegistrationNationalID: national ID check failed for %s: %v", phone.Redact(session.PhoneNumber), err)
+		slog.ErrorContext(ctx, "handleRegistrationNationalID: national ID check failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	} else if taken {
 		// Usually this is the same person on a new SIM (lost phone), so offer
@@ -468,12 +555,42 @@ func (h *USSDHandler) handleRegistrationNationalID(ctx context.Context, session 
 	}
 
 	session.Data["national_id"] = nationalID
+	delete(session.Data, creditConsentKey)
 
-	// No PIN service configured — create the account immediately (no PIN).
+	if h.askCreditConsent {
+		session.CurrentMenu = "register_consent"
+		if err := h.sessionManager.SaveSession(ctx, session); err != nil {
+			return "", sessionSaveErr(session, err)
+		}
+		return h.conWithNav(session, "register_consent", "reg_credit_consent"), nil
+	}
+	return h.continueToPIN(ctx, session)
+}
+
+// creditConsentKey holds the RFC 3339 time the user agreed to share their
+// details with the credit partner.
+const creditConsentKey = "credit_consent_at"
+
+// handleRegistrationConsent records whether the user agrees to share their
+// details with the credit partner. Declining still registers the account.
+func (h *USSDHandler) handleRegistrationConsent(ctx context.Context, session *Session, input string) (string, error) {
+	switch input {
+	case "1":
+		session.Data[creditConsentKey] = time.Now().UTC().Format(time.RFC3339)
+	case "2":
+		delete(session.Data, creditConsentKey)
+	default:
+		return h.conNav(session, "reg_credit_consent"), nil
+	}
+	return h.continueToPIN(ctx, session)
+}
+
+// continueToPIN moves registration on to PIN creation, or creates the
+// account straight away when no PIN service is configured.
+func (h *USSDHandler) continueToPIN(ctx context.Context, session *Session) (string, error) {
 	if h.pinService == nil {
 		return h.completeRegistration(ctx, session)
 	}
-
 	session.CurrentMenu = "pin_create"
 	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
 		return "", sessionSaveErr(session, err)
@@ -490,7 +607,7 @@ func (h *USSDHandler) handleRecoverOffer(ctx context.Context, session *Session, 
 		nationalID, _ := session.Data["recover_national_id"].(string)
 		userID, err := h.userService.GetUserIDByNationalID(ctx, nationalID)
 		if err != nil {
-			log.Printf("handleRecoverOffer: lookup by national ID failed for %s: %v", phone.Redact(session.PhoneNumber), err)
+			slog.ErrorContext(ctx, "handleRecoverOffer: lookup by national ID failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 			return h.formatError(session.Language, "error"), nil
 		}
 		if userID == "" {
@@ -508,7 +625,7 @@ func (h *USSDHandler) handleRecoverOffer(ctx context.Context, session *Session, 
 		}
 		qIDs, err := h.pinService.GetUserQuestionIDs(ctx, userID)
 		if err != nil {
-			log.Printf("handleRecoverOffer: GetUserQuestionIDs failed for %s: %v", phone.Redact(session.PhoneNumber), err)
+			slog.ErrorContext(ctx, "handleRecoverOffer: GetUserQuestionIDs failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 			return h.formatError(session.Language, "error"), nil
 		}
 		if len(qIDs) < 2 {
@@ -571,8 +688,12 @@ func (h *USSDHandler) handleRecoverSimQ2(ctx context.Context, session *Session, 
 		{QuestionID: q1ID, Answer: a1},
 		{QuestionID: q2ID, Answer: input},
 	})
+	if errors.Is(err, pinPkg.ErrAccountLocked) {
+		h.clearRecoverySession(session)
+		return h.formatLockedMessage(ctx, session), nil
+	}
 	if err != nil {
-		log.Printf("handleRecoverSimQ2: VerifySecurityAnswers failed for %s: %v", phone.Redact(session.PhoneNumber), err)
+		slog.ErrorContext(ctx, "handleRecoverSimQ2: VerifySecurityAnswers failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 	if !ok {
@@ -581,10 +702,10 @@ func (h *USSDHandler) handleRecoverSimQ2(ctx context.Context, session *Session, 
 	}
 
 	if err := h.userService.RebindMobileNumber(ctx, userID, session.PhoneNumber); err != nil {
-		log.Printf("handleRecoverSimQ2: rebind failed for user %s: %v", userID, err)
+		slog.ErrorContext(ctx, "handleRecoverSimQ2: rebind failed", slog.String("user_id", userID), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
-	log.Printf("account recovered onto new SIM: user=%s phone=%s", userID, phone.Redact(session.PhoneNumber))
+	slog.InfoContext(ctx, "account recovered onto new SIM", slog.String("user_id", userID), slog.String("phone_number", phone.Redact(session.PhoneNumber)))
 
 	h.clearRecoverySession(session)
 	session.UserID = userID
@@ -637,7 +758,7 @@ func elide(s string) string {
 func (h *USSDHandler) showMyDetails(ctx context.Context, session *Session, notice string) (string, error) {
 	userData, _, err := h.userService.GetUserWithAccounts(ctx, session.UserID)
 	if err != nil {
-		log.Printf("showMyDetails: lookup failed for %s: %v", phone.Redact(session.PhoneNumber), err)
+		slog.ErrorContext(ctx, "showMyDetails: lookup failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 	values, _ := userData.(map[string]any)
@@ -718,7 +839,7 @@ func (h *USSDHandler) handleBioEdit(ctx context.Context, session *Session, input
 	}
 
 	if err := h.userService.UpdateBio(ctx, session.UserID, bio); err != nil {
-		log.Printf("handleBioEdit: UpdateBio(%s) failed for %s: %v", key, phone.Redact(session.PhoneNumber), err)
+		slog.ErrorContext(ctx, "handleBioEdit: UpdateBio: failed", slog.String("key", key), slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 
@@ -755,6 +876,17 @@ func (h *USSDHandler) completeRegistration(ctx context.Context, session *Session
 	nationalID, _ := session.Data["national_id"].(string)
 	pinHash, _ := session.Data["pin_hash"].(string)
 
+	if h.pilotGate != nil {
+		ok, err := h.pilotGate.Matches(ctx, session.PhoneNumber, nationalID)
+		if err != nil {
+			slog.ErrorContext(ctx, "completeRegistration: pilot check failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
+			return h.formatError(session.Language, "error"), nil
+		}
+		if !ok {
+			return h.formatResponse(session.Language, "END", "pilot_closed"), nil
+		}
+	}
+
 	regReq := &RegisterUserRequest{
 		MobileNumber:      session.PhoneNumber,
 		NetworkCode:       session.NetworkCode,
@@ -767,16 +899,21 @@ func (h *USSDHandler) completeRegistration(ctx context.Context, session *Session
 		regReq.PinHash = pinHash
 		regReq.PinSetAt = &now
 	}
+	if raw, _ := session.Data[creditConsentKey].(string); raw != "" {
+		if at, err := time.Parse(time.RFC3339, raw); err == nil {
+			regReq.CreditConsentAt = &at
+		}
+	}
 
 	user, _, err := h.userService.RegisterUser(ctx, regReq)
 	if err != nil {
-		log.Printf("completeRegistration: RegisterUser failed for %s: %v", phone.Redact(session.PhoneNumber), err)
+		slog.ErrorContext(ctx, "completeRegistration: RegisterUser failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 		failNote := contracts.AccountNotification{
 			PhoneNumber: session.PhoneNumber,
 			Reason:      "Account creation failed. Please try again.",
 			Language:    session.Language,
 		}
-		h.notifyAsync(func(bg context.Context) error {
+		h.notifyAsync(ctx, func(bg context.Context) error {
 			return h.accountNotifier.NotifyRegistrationFailed(bg, failNote)
 		})
 		return h.formatError(session.Language, "error"), nil
@@ -791,6 +928,7 @@ func (h *USSDHandler) completeRegistration(ctx context.Context, session *Session
 	// Clear transient registration data.
 	delete(session.Data, "pin_hash")
 	delete(session.Data, "national_id")
+	delete(session.Data, creditConsentKey)
 
 	// Welcome SMS confirming the account is active. Fired off the request path:
 	// a slow SMS gateway must not delay the END screen (AT sandbox has timed out
@@ -801,7 +939,7 @@ func (h *USSDHandler) completeRegistration(ctx context.Context, session *Session
 		FullName:    fullName,
 		Language:    session.Language,
 	}
-	h.notifyAsync(func(bg context.Context) error {
+	h.notifyAsync(ctx, func(bg context.Context) error {
 		return h.accountNotifier.NotifyRegistrationSuccess(bg, welcomeNote)
 	})
 
@@ -816,12 +954,12 @@ func (h *USSDHandler) completeRegistration(ctx context.Context, session *Session
 // delivery must never block or delay a USSD response — a slow gateway can
 // breach the turn deadline. Uses a detached context (the request ctx is
 // cancelled the moment the handler returns).
-func (h *USSDHandler) notifyAsync(send func(ctx context.Context) error) {
+func (h *USSDHandler) notifyAsync(ctx context.Context, send func(ctx context.Context) error) {
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 		defer cancel()
 		if err := send(ctx); err != nil {
-			log.Printf("notifyAsync: notification delivery failed: %v", err)
+			slog.ErrorContext(ctx, "notifyAsync: notification delivery failed", slog.Any("error", err))
 		}
 	}()
 }
@@ -847,7 +985,7 @@ func isISODate(s string) bool {
 // product's fiat limits, stores product defaults (duration, schedule), and
 // skips directly to the confirmation screen.
 func (h *USSDHandler) handleLoanAmount(ctx context.Context, session *Session, input string) (string, error) {
-	cfg := h.loanService.GetProductConfig()
+	cfg := h.productFor(session)
 	if cfg == nil {
 		return h.formatError(session.Language, "error"), nil
 	}
@@ -870,6 +1008,9 @@ func (h *USSDHandler) handleLoanAmount(ctx context.Context, session *Session, in
 	session.Data["loan_duration"] = cfg.DurationDays
 	session.Data["repayment_schedule"] = cfg.RepaymentSchedule
 	session.Data["product_id"] = cfg.ProductID
+	if h.mobileMoneyBorrowOff {
+		return h.cashPickupOnly(ctx, session)
+	}
 	session.CurrentMenu = "payout_method"
 	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
 		return "", sessionSaveErr(session, err)
@@ -894,15 +1035,33 @@ func (h *USSDHandler) handlePayoutMethod(ctx context.Context, session *Session, 
 	default:
 		return h.showMenu(session, "payout_method")
 	}
-	session.CurrentMenu = "loan_confirm"
-	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
-		return "", sessionSaveErr(session, err)
-	}
-	return h.showLoanConfirmation(ctx, session)
+	return h.toLoanTerms(ctx, session)
 }
 
 // payoutOptionCashPickup is the payout menu key for the MoneyGram rail.
 const payoutOptionCashPickup = "1"
+
+// cashPickupOnly sends a loan straight to cash pickup when mobile money is
+// switched off. An amount outside the anchor's corridor re-prompts the amount
+// with the bound, since there is no other rail to offer.
+func (h *USSDHandler) cashPickupOnly(ctx context.Context, session *Session) (string, error) {
+	if isMax, limitLocal, out := h.cashPickupLimit(ctx, session); out {
+		for _, k := range navBackClears["payout_method"] {
+			delete(session.Data, k)
+		}
+		currency, _ := session.Data["local_currency"].(string)
+		key := "loan_cash_pickup_min_amount"
+		if isMax {
+			key = "loan_cash_pickup_max_amount"
+		}
+		if err := h.sessionManager.SaveSession(ctx, session); err != nil {
+			return "", sessionSaveErr(session, err)
+		}
+		return "CON " + h.withNavHint(session, "loan_amount", Format(session.Language, key, currency, limitLocal)), nil
+	}
+	session.Data["payout_method"] = "cash_pickup"
+	return h.toLoanTerms(ctx, session)
+}
 
 // cashPickupOutOfRange reports whether the pending loan converts to an amount
 // outside the anchor's withdraw corridor, returning the payout menu re-rendered
@@ -910,28 +1069,14 @@ const payoutOptionCashPickup = "1"
 // losing the session. Leaving the option on screen would just loop them back
 // here.
 func (h *USSDHandler) cashPickupOutOfRange(ctx context.Context, session *Session) (string, bool) {
-	if h.rateService == nil {
+	isMax, limitLocal, out := h.cashPickupLimit(ctx, session)
+	if !out {
 		return "", false
 	}
 	currency, _ := session.Data["local_currency"].(string)
-	rate, err := h.rateService.GetExchangeRate(ctx, currency)
-	if err != nil || rate <= 0 {
-		log.Printf("cashPickupOutOfRange: exchange rate unavailable for %s: %v", currency, err)
-		return "", false
-	}
-
-	fiatAmount := float64(toInt64(session.Data["loan_amount_local"])) / 100.0
-	usdAmount := fiatAmount / rate
-
 	msgKey := "loan_cash_pickup_min"
-	limitUSD := moneygram.MinWithdrawUSD
-	switch {
-	case usdAmount < moneygram.MinWithdrawUSD:
-	case usdAmount > moneygram.MaxWithdrawUSD:
+	if isMax {
 		msgKey = "loan_cash_pickup_max"
-		limitUSD = moneygram.MaxWithdrawUSD
-	default:
-		return "", false
 	}
 
 	menu, err := h.menuRegistry.Get("payout_method")
@@ -950,14 +1095,136 @@ func (h *USSDHandler) cashPickupOutOfRange(ctx context.Context, session *Session
 		remaining.Options = append(remaining.Options, opt)
 	}
 
-	// Floor rounds up and ceiling rounds down, so the figure shown is always
-	// one the borrower can actually transact.
-	limitLocal := math.Ceil(limitUSD * rate)
-	if msgKey == "loan_cash_pickup_max" {
-		limitLocal = math.Floor(limitUSD * rate)
-	}
 	msg := Format(session.Language, msgKey, currency, limitLocal)
 	return "CON " + h.withNavHint(session, "payout_method", msg+"\n"+remaining.Render(session.Language)), true
+}
+
+// cashPickupLimit reports whether the pending loan converts to an amount
+// outside the anchor's withdraw corridor, and if so which bound it breaks and
+// that bound in local currency. An unavailable rate reports in range; the
+// anchor enforces the corridor again at payout.
+func (h *USSDHandler) cashPickupLimit(ctx context.Context, session *Session) (isMax bool, limitLocal float64, out bool) {
+	if h.rateService == nil {
+		return false, 0, false
+	}
+	currency, _ := session.Data["local_currency"].(string)
+	rate, err := h.rateService.GetExchangeRate(ctx, currency)
+	if err != nil || rate <= 0 {
+		slog.ErrorContext(ctx, "cashPickupLimit: exchange rate unavailable", slog.String("currency", currency), slog.Any("error", err))
+		return false, 0, false
+	}
+
+	fiatAmount := float64(toInt64(session.Data["loan_amount_local"])) / 100.0
+	usdAmount := fiatAmount / rate
+
+	// The origination fee is deducted from the payout, so the floor applies
+	// to what is left after it.
+	netShare := 1.0
+	if cfg := h.productFor(session); cfg != nil && cfg.OriginationFeeBps > 0 {
+		netShare = 1 - float64(cfg.OriginationFeeBps)/10_000
+	}
+
+	// Floor rounds up and ceiling rounds down, so the figure shown is always
+	// one the borrower can actually transact.
+	switch {
+	case usdAmount*netShare < moneygram.MinWithdrawUSD:
+		return false, math.Ceil(moneygram.MinWithdrawUSD / netShare * rate), true
+	case usdAmount > moneygram.MaxWithdrawUSD:
+		return true, math.Floor(moneygram.MaxWithdrawUSD * rate), true
+	default:
+		return false, 0, false
+	}
+}
+
+// toLoanTerms moves a loan with a chosen payout method to the terms screen.
+func (h *USSDHandler) toLoanTerms(ctx context.Context, session *Session) (string, error) {
+	session.CurrentMenu = "loan_terms"
+	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
+		return "", sessionSaveErr(session, err)
+	}
+	return h.showLoanTerms(ctx, session)
+}
+
+// loanTerms returns the borrower policy terms to disclose, or nil when the
+// loan service has none.
+func (h *USSDHandler) loanTerms(ctx context.Context) (*LoanTerms, error) {
+	provider, ok := h.loanService.(LoanTermsProvider)
+	if !ok {
+		return nil, nil //nolint:nilnil // no provider means no borrower policy to disclose
+	}
+	return provider.GetLoanTerms(ctx)
+}
+
+// showLoanTerms discloses the maximum APR, the most the borrower could repay
+// by the due date, and the late-payment tiers before the PIN screen. With no
+// borrower policy in force there is nothing to disclose and the flow goes
+// straight to confirmation.
+func (h *USSDHandler) showLoanTerms(ctx context.Context, session *Session) (string, error) {
+	terms, err := h.loanTerms(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "loan terms unavailable", slog.Any("error", err))
+		return h.formatError(session.Language, "error"), nil
+	}
+	if terms == nil {
+		delete(session.Data, loanDisclosureKey)
+		session.CurrentMenu = "loan_confirm"
+		if err := h.sessionManager.SaveSession(ctx, session); err != nil {
+			return "", sessionSaveErr(session, err)
+		}
+		return h.showLoanConfirmation(ctx, session)
+	}
+	cfg := h.productFor(session)
+	if cfg == nil {
+		return h.formatError(session.Language, "error"), nil
+	}
+	d := NewLoanDisclosure(session.Language, cfg.Currency, float64(toInt64(session.Data["loan_amount_local"]))/100,
+		cfg.DurationDays, time.Now(), *terms)
+	if err := setDisclosure(session, d); err != nil {
+		return "", err
+	}
+	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
+		return "", sessionSaveErr(session, err)
+	}
+	return "CON " + h.withNavHint(session, "loan_terms", d.Text), nil
+}
+
+// backToLoanTerms is the back step from confirmation. With no terms to
+// disclose the terms step was skipped, so back continues to the payout menu.
+func (h *USSDHandler) backToLoanTerms(ctx context.Context, session *Session) (string, error) {
+	terms, err := h.loanTerms(ctx)
+	if err == nil && terms != nil {
+		return h.showLoanTerms(ctx, session)
+	}
+	for _, k := range navBackClears["loan_terms"] {
+		delete(session.Data, k)
+	}
+	if h.mobileMoneyBorrowOff {
+		for _, k := range navBackClears["payout_method"] {
+			delete(session.Data, k)
+		}
+		session.CurrentMenu = "loan_amount"
+		if err := h.sessionManager.SaveSession(ctx, session); err != nil {
+			return "", sessionSaveErr(session, err)
+		}
+		return h.showLoanAmountMenu(session)
+	}
+	session.CurrentMenu = "payout_method"
+	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
+		return "", sessionSaveErr(session, err)
+	}
+	return h.showMenu(session, "payout_method")
+}
+
+// handleLoanTerms accepts the terms and moves to the PIN screen.
+func (h *USSDHandler) handleLoanTerms(ctx context.Context, session *Session, input string) (string, error) {
+	if input != "1" {
+		return h.showLoanTerms(ctx, session)
+	}
+	session.CurrentMenu = "loan_confirm"
+	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
+		return "", sessionSaveErr(session, err)
+	}
+	return h.showLoanConfirmation(ctx, session)
 }
 
 // handleLoanConfirm accepts the PIN entered on the confirmation screen. The
@@ -978,7 +1245,7 @@ func (h *USSDHandler) handleLoanConfirm(ctx context.Context, session *Session, i
 		if errors.Is(err, pinPkg.ErrAccountLocked) {
 			return h.formatLockedMessage(ctx, session), nil
 		}
-		log.Printf("VerifyPIN system error (menu=%s) for %s: %v", session.CurrentMenu, phone.Redact(session.PhoneNumber), err)
+		slog.ErrorContext(ctx, "VerifyPIN system error", slog.String("current_menu", session.CurrentMenu), slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 
@@ -1021,6 +1288,7 @@ func (h *USSDHandler) submitLoan(ctx context.Context, session *Session) (string,
 	if h.userService == nil || h.loanService == nil {
 		return h.formatError(session.Language, "error"), nil
 	}
+	acceptedAt := time.Now().UTC()
 
 	// Get loan details from session.
 	duration := toInt(session.Data["loan_duration"])
@@ -1030,22 +1298,6 @@ func (h *USSDHandler) submitLoan(ctx context.Context, session *Session) (string,
 	// Fetch exchange rate for KES to USDC conversion.
 	localAmount := toInt64(session.Data["loan_amount_local"])
 	localCurrency, _ := session.Data["local_currency"].(string)
-
-	var sellRate float64
-	if h.rateService != nil {
-		rate, err := h.rateService.GetExchangeRate(ctx, localCurrency)
-		if err != nil {
-			log.Printf("submitLoan: failed to get exchange rate: %v", err)
-			return h.formatError(session.Language, "error"), nil
-		}
-		sellRate = rate
-	} else {
-		sellRate = 153.50 // fallback
-	}
-
-	// Convert local currency to USDC stroops: (fiat / rate) * 1e7
-	fiatAmount := float64(localAmount) / 100.0
-	usdcStroops := int64(fiatAmount / sellRate * 1e7)
 
 	// Get user and first account.
 	userData, accounts, err := h.userService.GetUserWithAccounts(ctx, session.UserID)
@@ -1110,6 +1362,16 @@ func (h *USSDHandler) submitLoan(ctx context.Context, session *Session) (string,
 	// ends immediately. The user is notified via SMS on success or failure.
 	payoutMethod, _ := session.Data["payout_method"].(string)
 
+	sellRate, rampProvider, err := h.quoteDisbursement(ctx, payoutMethod, localAmount, localCurrency, countryCode)
+	if err != nil {
+		slog.ErrorContext(ctx, "submitLoan: failed to get exchange rate", slog.Any("error", err))
+		return h.formatError(session.Language, "error"), nil
+	}
+
+	// Convert local currency to USDC stroops: (fiat / rate) * 1e7
+	fiatAmount := float64(localAmount) / 100.0
+	usdcStroops := int64(fiatAmount / sellRate * 1e7)
+
 	loanReq := &LoanRequest{
 		UserID:          session.UserID,
 		AccountID:       accountID,
@@ -1129,6 +1391,7 @@ func (h *USSDHandler) submitLoan(ctx context.Context, session *Session) (string,
 		LocalCurrency:   localCurrency,
 		ConversionRate:  sellRate,
 		PayoutMethod:    payoutMethod,
+		RampProvider:    rampProvider,
 		BirthDate:       birthDate,
 		Address:         address,
 		City:            city,
@@ -1140,17 +1403,47 @@ func (h *USSDHandler) submitLoan(ctx context.Context, session *Session) (string,
 	// cash-pickup uses it for the SEP-10 child memo, and the disbursement
 	// pipeline uses it to ensure the on-chain identity exists before lending.
 	loanReq.ChildAccountIndex = accountIndex
+	loanReq.Language = session.Language
+	loanReq.AcceptedAt = acceptedAt
+	if loanReq.Disclosure, err = disclosureFrom(session); err != nil {
+		slog.WarnContext(ctx, "submitLoan: accepted disclosure unreadable, loan proceeds without it", slog.String("user_id", session.UserID), slog.Any("error", err))
+	}
 	go func() {
-		// Use a detached context so the pipeline isn't cancelled when the
-		// USSD request context expires.
-		bgCtx := context.Background()
+		// Detached so the pipeline isn't cancelled when the USSD request
+		// context expires.
+		bgCtx := context.WithoutCancel(ctx)
 		if _, err := h.loanService.RequestLoan(bgCtx, loanReq); err != nil {
-			log.Printf("async loan disbursement failed: user=%s error=%v", loanReq.UserID, err)
+			slog.ErrorContext(bgCtx, "async loan disbursement failed", slog.String("user_id", loanReq.UserID), slog.Any("error", err))
 		}
 	}()
 
 	localKES := float64(localAmount) / 100
 	return "END " + Format(session.Language, "loan_processing", localCurrency, localKES), nil
+}
+
+// quoteDisbursement prices the loan before anything is borrowed. Mobile money
+// is quoted by the provider that will execute it when the rate service can
+// route; otherwise, and for cash pickup, the shared rate applies and no
+// provider is pinned.
+func (h *USSDHandler) quoteDisbursement(ctx context.Context, payoutMethod string, localAmount int64, currency, country string) (rate float64, provider string, err error) {
+	if h.rateService == nil {
+		return 153.50, "", nil
+	}
+	if quoter, ok := h.rateService.(DisbursementQuoter); ok && isMobileMoney(payoutMethod) {
+		q, err := quoter.QuoteDisbursement(ctx, DisbursementQuoteRequest{
+			LocalAmount: localAmount, LocalCurrency: currency, CountryCode: country,
+		})
+		if err == nil && q.SellRate > 0 {
+			return q.SellRate, q.Provider, nil
+		}
+		slog.WarnContext(ctx, "submitLoan: routed quote unavailable, using the shared rate", slog.Any("error", err))
+	}
+	rate, err = h.rateService.GetExchangeRate(ctx, currency)
+	return rate, "", err
+}
+
+func isMobileMoney(payoutMethod string) bool {
+	return payoutMethod == "" || payoutMethod == "mobile_money"
 }
 
 // handleMyLoans texts the borrower a statement of their current loan rather
@@ -1164,6 +1457,7 @@ func (h *USSDHandler) handleMyLoans(ctx context.Context, session *Session) (stri
 
 	loans, err := h.loanService.GetUserLoans(ctx, session.UserID)
 	if err != nil {
+		slog.ErrorContext(ctx, "could not load the user's loans", slog.String("user_id", session.UserID), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 	if len(loans) == 0 {
@@ -1183,7 +1477,7 @@ func (h *USSDHandler) handleMyLoans(ctx context.Context, session *Session) (stri
 	}
 
 	if err := h.loanNotifier.NotifyLoanStatement(ctx, note); err != nil {
-		log.Printf("handleMyLoans: statement SMS failed for %s: %v", phone.Redact(session.PhoneNumber), err)
+		slog.ErrorContext(ctx, "handleMyLoans: statement SMS failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 
@@ -1205,7 +1499,7 @@ func loanStatus(loan any) string {
 // none, so a quote failure there is the normal case rather than an error.
 func isQuotable(status string) bool {
 	switch strings.ToLower(status) {
-	case "disbursed", "repaid", "defaulted":
+	case "disbursed", "repaid", "defaulted", "recovered":
 		return true
 	default:
 		return false
@@ -1239,13 +1533,13 @@ func (h *USSDHandler) loanStatement(ctx context.Context, session *Session, loan 
 	}
 
 	if note.LoanID == "" || note.LoanReference == "" {
-		log.Printf("loanStatement: loan record lacks an id or reference for %s", phone.Redact(session.PhoneNumber))
+		slog.InfoContext(ctx, "loanStatement: loan record lacks an id or reference", slog.String("phone_number", phone.Redact(session.PhoneNumber)))
 		return contracts.LoanNotification{}, false
 	}
 
 	quote, err := h.loanService.GetRepaymentQuote(ctx, note.LoanID)
 	if err != nil {
-		log.Printf("loanStatement: quote failed for loan %s: %v", note.LoanReference, err)
+		slog.ErrorContext(ctx, "loanStatement: quote failed", slog.String("loan_reference", note.LoanReference), slog.Any("error", err))
 		return contracts.LoanNotification{}, false
 	}
 
@@ -1276,6 +1570,8 @@ func (h *USSDHandler) handleRepayLoan(ctx context.Context, session *Session, _ s
 	// Carried across the turn so the confirmation screen quotes the same
 	// figure the borrower just saw, without re-running the FX cascade.
 	session.Data["repay_display_amount"] = chosen.DisplayAmount
+	session.Data["repay_local_cents"] = chosen.LocalCents
+	session.Data["repay_local_currency"] = chosen.LocalCurrency
 	session.Data["repay_mpesa_status"] = chosen.RepaymentStatus
 	session.Data["repay_provider"] = chosen.RepaymentProvider
 	session.CurrentMenu = "repay_rail"
@@ -1292,6 +1588,8 @@ type repayLoanChoice struct {
 	Reference         string
 	PayoffStroops     int64
 	DisplayAmount     string
+	LocalCents        int64
+	LocalCurrency     string
 	RepaymentStatus   string
 	RepaymentProvider string
 }
@@ -1342,8 +1640,10 @@ func (h *USSDHandler) newestRepayableLoan(ctx context.Context, session *Session)
 			if quote, err := h.loanService.GetRepaymentQuote(ctx, choice.ID); err == nil {
 				choice.PayoffStroops = quote.AmountUSDCStroops
 				choice.DisplayAmount = formatOwed(quote)
+				choice.LocalCents = quote.AmountLocalCents
+				choice.LocalCurrency = quote.LocalCurrency
 			} else {
-				log.Printf("repayment quote failed for loan %s: %v", choice.ID, err)
+				slog.ErrorContext(ctx, "repayment quote failed", slog.String("loan_id", choice.ID), slog.Any("error", err))
 			}
 		}
 		return choice, true, nil
@@ -1371,7 +1671,7 @@ func (h *USSDHandler) repayRails(session *Session, chosen repayLoanChoice) []rep
 	if chosen.cashRailEligible() {
 		rails = append(rails, repayRail{key: "cash", label: "repay_rail_cash"})
 	}
-	if h.repayPaybill != "" {
+	if h.repayPaybill != "" || h.mpesaPrompter != nil || h.carrierPrompter != nil {
 		rails = append(rails, repayRail{key: "mobile", label: "repay_rail_mobile"})
 	}
 	return rails
@@ -1389,22 +1689,59 @@ func anyRepaymentOpen(session *Session) bool {
 }
 
 // mobileRepayRails lists the mobile-money options for this loan, in display
-// order: the prompt first (it is the one-tap path), the passive paybill
-// always. An open repayment — any provider — empties the list: the open rail
+// order: the prompt first (it is the one-tap path), then the paybill when one
+// is configured. An open repayment — any provider — empties the list: the open rail
 // must settle or lapse before another is offered.
+//
+// A prompt can only reach a wallet on the network the borrower is dialing
+// from, so a network the gateway reports narrows the prompts to that one. A
+// network guessed from the number's prefix only orders them, since a ported
+// number keeps its old prefix.
 func (h *USSDHandler) mobileRepayRails(session *Session) []repayRail {
 	if anyRepaymentOpen(session) {
 		return nil
 	}
+	network, reported := promptNetwork(session)
+	mpesa := repayRail{key: "mpesa", label: "repay_rail_mpesa"}
+	airtel := repayRail{key: "airtel", label: "repay_rail_airtel"}
+	prompts := []repayRail{mpesa, airtel}
+	if network == phone.OperatorAirtel {
+		prompts = []repayRail{airtel, mpesa}
+	}
+
 	var rails []repayRail
-	if h.mpesaPrompter != nil {
-		rails = append(rails, repayRail{key: "mpesa", label: "repay_rail_mpesa"})
+	for _, rail := range prompts {
+		switch {
+		case rail.key == "mpesa" && h.mpesaPrompter == nil,
+			rail.key == "airtel" && h.carrierPrompter == nil,
+			reported && rail.key == "mpesa" && network != phone.OperatorSafaricom,
+			reported && rail.key == "airtel" && network != phone.OperatorAirtel:
+			continue
+		}
+		rails = append(rails, rail)
 	}
-	if h.carrierPrompter != nil {
-		rails = append(rails, repayRail{key: "airtel", label: "repay_rail_airtel"})
+	if h.repayPaybill != "" {
+		rails = append(rails, repayRail{key: "paybill", label: "repay_mobile_paybill"})
 	}
-	rails = append(rails, repayRail{key: "paybill", label: "repay_mobile_paybill"})
 	return rails
+}
+
+// promptNetwork returns the operator a repayment prompt for this session
+// would reach, and whether the gateway reported it. The session's network
+// code is the network the SIM is on, so it holds for ported numbers; without
+// one, the number's prefix allocation is the best guess.
+func promptNetwork(session *Session) (phone.KenyaOperator, bool) {
+	if m, ok := NetworkMappings[session.NetworkCode]; ok && m.Country == "KE" && m.MomoNetworkCode != "SANDBOX" {
+		switch m.MomoNetworkCode {
+		case "MPESA":
+			return phone.OperatorSafaricom, true
+		case "AIRTEL":
+			return phone.OperatorAirtel, true
+		default:
+			return phone.OperatorUnknown, true
+		}
+	}
+	return phone.KenyaOperatorByPrefix(session.PhoneNumber), false
 }
 
 // showRepayRailMenu offers the ways this particular loan can be repaid.
@@ -1460,10 +1797,34 @@ func (h *USSDHandler) showRepayMobileMenu(session *Session, chosen repayLoanChoi
 	body.WriteString(Format(session.Language, "repay_mobile_header", chosen.DisplayAmount))
 
 	rails := h.mobileRepayRails(session)
+	if len(rails) == 0 {
+		return h.formatResponse(session.Language, "END", "repay_no_rail"), nil
+	}
 	for i, rail := range rails {
-		fmt.Fprintf(&body, "\n%d. %s", i+1, GetLocalizedMessage(session.Language, rail.label))
+		label := GetLocalizedMessage(session.Language, rail.label)
+		if total, ok := h.promptTotalWithFee(session, rail.key); ok {
+			label = Format(session.Language, "repay_rail_with_fee", label, total)
+		}
+		fmt.Fprintf(&body, "\n%d. %s", i+1, label)
 	}
 	return h.conNavText(session, body.String()), nil
+}
+
+// promptTotalWithFee is what a prompt on rail is estimated to ask for when its
+// collector adds a fee: the payoff in whole units, as prompts collect, plus
+// that fee.
+func (h *USSDHandler) promptTotalWithFee(session *Session, rail string) (string, bool) {
+	cents := int64FromSession(session, "repay_local_cents")
+	currency := stringFromSession(session, "repay_local_currency")
+	if h.promptFee == nil || cents <= 0 || currency == "" {
+		return "", false
+	}
+	whole := (cents + 99) / 100 * 100
+	fee, ok := h.promptFee(rail, whole, currency)
+	if !ok || fee <= 0 {
+		return "", false
+	}
+	return minorAmount(currency, whole+fee), true
 }
 
 // handleRepayRail acts on the borrower's choice of repayment rail. The number
@@ -1525,7 +1886,7 @@ func (h *USSDHandler) handleRepayMobile(ctx context.Context, session *Session, i
 	case "airtel":
 		return h.startAirtelRepayment(ctx, session, chosen)
 	case "paybill":
-		return h.showPaybill(session, chosen)
+		return h.showPaybill(ctx, session, chosen)
 	}
 	return h.conNavText(session, GetLocalizedMessage(session.Language, "invalid_option")), nil
 }
@@ -1537,8 +1898,9 @@ func (h *USSDHandler) startMpesaRepayment(ctx context.Context, session *Session,
 	if h.mpesaPrompter == nil {
 		return h.formatError(session.Language, "error"), nil
 	}
-	if err := h.mpesaPrompter.PromptRepayment(ctx, chosen.ID, session.PhoneNumber); err != nil {
-		log.Printf("mpesa prompt refused for loan %s: %v", chosen.ID, err)
+	prompted, err := h.mpesaPrompter.PromptRepayment(ctx, chosen.ID, session.PhoneNumber)
+	if err != nil {
+		slog.ErrorContext(ctx, "mpesa prompt refused", slog.String("loan_id", chosen.ID), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 	session.Data["repay_mpesa_status"] = "initiated"
@@ -1546,8 +1908,7 @@ func (h *USSDHandler) startMpesaRepayment(ctx context.Context, session *Session,
 	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
 		return "", sessionSaveErr(session, err)
 	}
-	return h.formatResponse(session.Language, "END",
-		Format(session.Language, "repay_mpesa_sent", chosen.DisplayAmount)), nil
+	return h.formatResponse(session.Language, "END", promptedMessage(session.Language, "repay_mpesa_sent", prompted, chosen.DisplayAmount)), nil
 }
 
 // startAirtelRepayment pushes an Airtel USSD payment request for the payoff.
@@ -1559,8 +1920,9 @@ func (h *USSDHandler) startAirtelRepayment(ctx context.Context, session *Session
 	if h.carrierPrompter == nil {
 		return h.formatError(session.Language, "error"), nil
 	}
-	if err := h.carrierPrompter.PromptRepaymentVia(ctx, chosen.ID, session.PhoneNumber, "airtel"); err != nil {
-		log.Printf("airtel prompt refused for loan %s: %v", chosen.ID, err)
+	prompted, err := h.carrierPrompter.PromptRepaymentVia(ctx, chosen.ID, session.PhoneNumber, "airtel")
+	if err != nil {
+		slog.ErrorContext(ctx, "airtel prompt refused", slog.String("loan_id", chosen.ID), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 	// The session's in-flight key is rail-agnostic despite its name; the
@@ -1570,8 +1932,7 @@ func (h *USSDHandler) startAirtelRepayment(ctx context.Context, session *Session
 	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
 		return "", sessionSaveErr(session, err)
 	}
-	return h.formatResponse(session.Language, "END",
-		Format(session.Language, "repay_airtel_sent", chosen.DisplayAmount)), nil
+	return h.formatResponse(session.Language, "END", promptedMessage(session.Language, "repay_airtel_sent", prompted, chosen.DisplayAmount)), nil
 }
 
 // startCashRepayment locks the payoff and opens a MoneyGram cash deposit.
@@ -1583,7 +1944,7 @@ func (h *USSDHandler) startCashRepayment(ctx context.Context, session *Session, 
 	// Returns before the deposit exists — see LoanService.InitiateRepayment.
 	// Only a refusal to start is reported here; everything after arrives by SMS.
 	if err := h.loanService.InitiateRepayment(ctx, chosen.ID, session.PhoneNumber); err != nil {
-		log.Printf("initiate repayment refused for loan %s: %v", chosen.ID, err)
+		slog.ErrorContext(ctx, "initiate repayment refused", slog.String("loan_id", chosen.ID), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 
@@ -1606,7 +1967,7 @@ func (h *USSDHandler) startCashRepayment(ctx context.Context, session *Session, 
 // borrower, since the session ends before they can type the numbers into the
 // M-Pesa menu. No payment is initiated: the borrower pays from their own
 // mobile-money menu, and the loan reference is what attributes it.
-func (h *USSDHandler) showPaybill(session *Session, chosen repayLoanChoice) (string, error) {
+func (h *USSDHandler) showPaybill(ctx context.Context, session *Session, chosen repayLoanChoice) (string, error) {
 	if h.repayPaybill == "" {
 		return h.formatResponse(session.Language, "END", "repay_no_rail"), nil
 	}
@@ -1614,7 +1975,7 @@ func (h *USSDHandler) showPaybill(session *Session, chosen repayLoanChoice) (str
 	// DisplayAmount is a pre-rendered "KES 1234.56" string, so the SMS parses
 	// it back into the fields the template formats. Parsing what we just
 	// rendered is ugly but keeps the notification contract numeric.
-	h.sendPaybillSMS(session, chosen)
+	h.sendPaybillSMS(ctx, session, chosen)
 
 	return h.formatResponse(session.Language, "END",
 		Format(session.Language, "repay_paybill", chosen.DisplayAmount, h.repayPaybill, chosen.Reference)), nil
@@ -1622,9 +1983,9 @@ func (h *USSDHandler) showPaybill(session *Session, chosen repayLoanChoice) (str
 
 // sendPaybillSMS texts the paybill instructions. Best effort: the USSD screen
 // already carries the same details, so a failed send is logged, not reported.
-func (h *USSDHandler) sendPaybillSMS(session *Session, chosen repayLoanChoice) {
+func (h *USSDHandler) sendPaybillSMS(ctx context.Context, session *Session, chosen repayLoanChoice) {
 	amount, currency := parseDisplayAmount(chosen.DisplayAmount)
-	err := h.loanNotifier.NotifyRepaymentPaybill(context.Background(), contracts.LoanNotification{
+	err := h.loanNotifier.NotifyRepaymentPaybill(ctx, contracts.LoanNotification{
 		LoanID:          chosen.ID,
 		LoanReference:   chosen.Reference,
 		PhoneNumber:     session.PhoneNumber,
@@ -1633,7 +1994,7 @@ func (h *USSDHandler) sendPaybillSMS(session *Session, chosen repayLoanChoice) {
 		DisplayCurrency: currency,
 	})
 	if err != nil {
-		log.Printf("paybill SMS failed for loan %s: %v", chosen.ID, err)
+		slog.ErrorContext(ctx, "paybill SMS failed", slog.String("loan_id", chosen.ID), slog.Any("error", err))
 	}
 }
 
@@ -1651,6 +2012,27 @@ func parseDisplayAmount(s string) (float64, string) {
 		return 0, parts[0]
 	}
 	return amount, parts[0]
+}
+
+// promptedAmount is the figure the borrower's prompt shows, else the quote.
+func promptedAmount(p PromptedRepayment, quoted string) string {
+	if p.AmountMinor <= 0 || p.Currency == "" {
+		return quoted
+	}
+	return minorAmount(p.Currency, p.AmountMinor)
+}
+
+// promptedMessage is the prompt-sent screen, noting the collector's fee when
+// the prompt carries one.
+func promptedMessage(language, key string, p PromptedRepayment, quoted string) string {
+	if p.FeeMinor > 0 && p.Currency != "" && p.AmountMinor > p.FeeMinor {
+		return Format(language, key+"_fee", minorAmount(p.Currency, p.AmountMinor))
+	}
+	return Format(language, key, promptedAmount(p, quoted))
+}
+
+func minorAmount(currency string, minor int64) string {
+	return fmt.Sprintf("%s %.2f", currency, float64(minor)/100.0)
 }
 
 // formatOwed renders what the borrower owes, in their own currency.
@@ -1738,7 +2120,7 @@ func (h *USSDHandler) showRegistrationMenu(session *Session) (string, error) {
 }
 
 func (h *USSDHandler) showLoanAmountMenu(session *Session) (string, error) {
-	cfg := h.loanService.GetProductConfig()
+	cfg := h.productFor(session)
 	if cfg == nil {
 		return h.formatError(session.Language, "error"), nil
 	}
@@ -1773,8 +2155,9 @@ func (h *USSDHandler) renderAccountMenu(session *Session) (string, error) {
 	return menu.Render(session.Language), nil
 }
 
-// showLoanConfirmation displays the terms — principal amount and duration only
-// — above the PIN prompt that accepts them. APR, estimated total, and exchange
+// showLoanConfirmation displays the terms — principal amount and duration, plus
+// the origination fee and net payout when the product charges one — above the
+// PIN prompt that accepts them. APR, estimated total, and exchange
 // rate are intentionally omitted: the repayment total is computed later and the
 // APR is dynamic.
 func (h *USSDHandler) showLoanConfirmation(ctx context.Context, session *Session) (string, error) {
@@ -1785,7 +2168,7 @@ func (h *USSDHandler) showLoanConfirmation(ctx context.Context, session *Session
 // leading notice — a wrong-PIN warning or a format reminder. The notice goes
 // above the terms so the terms stay adjacent to the PIN prompt they authorize.
 func (h *USSDHandler) showLoanConfirmationWith(_ context.Context, session *Session, notice string) (string, error) {
-	cfg := h.loanService.GetProductConfig()
+	cfg := h.productFor(session)
 	if cfg == nil {
 		return h.formatError(session.Language, "error"), nil
 	}
@@ -1795,6 +2178,11 @@ func (h *USSDHandler) showLoanConfirmationWith(_ context.Context, session *Sessi
 	duration := cfg.DurationDays
 
 	body := Format(session.Language, "loan_confirm_summary", cfg.Currency, localAmount, duration)
+	if cfg.OriginationFeeBps > 0 {
+		fee := math.Ceil(localAmount * float64(cfg.OriginationFeeBps) / 10_000)
+		body = Format(session.Language, "loan_confirm_summary_fee", cfg.Currency, localAmount, duration,
+			cfg.Currency, fee, cfg.Currency, localAmount-fee)
+	}
 	if notice != "" {
 		body = notice + "\n" + body
 	}
@@ -1846,7 +2234,7 @@ func (h *USSDHandler) handlePINConfirm(ctx context.Context, session *Session, in
 	// registering a new one — so set it directly rather than re-creating.
 	if setOnly, _ := session.Data["set_pin_only"].(bool); setOnly {
 		if err := h.pinService.SetPIN(ctx, session.UserID, newPIN); err != nil {
-			log.Printf("handlePINConfirm: SetPIN (self-heal) failed for %s: %v", phone.Redact(session.PhoneNumber), err)
+			slog.ErrorContext(ctx, "handlePINConfirm: SetPIN (self-heal) failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 			return h.formatError(session.Language, "error"), nil
 		}
 		delete(session.Data, "new_pin")
@@ -1860,7 +2248,7 @@ func (h *USSDHandler) handlePINConfirm(ctx context.Context, session *Session, in
 
 	hash, err := pinPkg.HashPIN(newPIN)
 	if err != nil {
-		log.Printf("handlePINConfirm: hash PIN failed for %s: %v", phone.Redact(session.PhoneNumber), err)
+		slog.ErrorContext(ctx, "handlePINConfirm: hash PIN failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 	delete(session.Data, "new_pin")
@@ -1947,7 +2335,7 @@ func (h *USSDHandler) handleSecurityQ2Answer(ctx context.Context, session *Sessi
 		{QuestionID: q2ID, Answer: input},
 	})
 	if err != nil {
-		log.Printf("handleSecurityQ2Answer: failed to save security questions: %v", err)
+		slog.ErrorContext(ctx, "handleSecurityQ2Answer: failed to save security questions", slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 
@@ -2024,7 +2412,7 @@ func (h *USSDHandler) handlePINChangeOld(ctx context.Context, session *Session, 
 		if errors.Is(err, pinPkg.ErrAccountLocked) {
 			return h.formatLockedMessage(ctx, session), nil
 		}
-		log.Printf("VerifyPIN system error (menu=%s) for %s: %v", session.CurrentMenu, phone.Redact(session.PhoneNumber), err)
+		slog.ErrorContext(ctx, "VerifyPIN system error", slog.String("current_menu", session.CurrentMenu), slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 
@@ -2079,7 +2467,7 @@ func (h *USSDHandler) handlePINChangeConfirm(ctx context.Context, session *Sessi
 
 	oldPIN, _ := session.Data["old_pin"].(string)
 	if err := h.pinService.ChangePIN(ctx, session.UserID, oldPIN, newPIN); err != nil {
-		log.Printf("handlePINChangeConfirm: ChangePIN failed: %v", err)
+		slog.ErrorContext(ctx, "handlePINChangeConfirm: ChangePIN failed", slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 
@@ -2102,6 +2490,7 @@ func (h *USSDHandler) handlePINRecoveryNationalID(ctx context.Context, session *
 	// Look up user and check national ID matches.
 	user, _, err := h.userService.GetUserWithAccounts(ctx, session.UserID)
 	if err != nil {
+		slog.ErrorContext(ctx, "could not load the user for national ID check", slog.String("user_id", session.UserID), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 
@@ -2133,7 +2522,7 @@ func (h *USSDHandler) handlePINRecoveryNationalID(ctx context.Context, session *
 	//     the national-ID-only path is closed for that user).
 	//   - not set -> proceed straight to a new PIN on this SIM.
 	//
-	// See ussd-registration-redesign: refusing a reset here used to strand any
+	// Refusing a reset here used to strand any
 	// user who never completed the (previously unreachable) security-question
 	// step — a forgotten PIN meant a permanently unusable account.
 	if session.Data["recovery_q1_id"] == nil || session.Data["recovery_q2_id"] == nil {
@@ -2185,8 +2574,11 @@ func (h *USSDHandler) handlePINRecoveryQ2(ctx context.Context, session *Session,
 		{QuestionID: q1ID, Answer: a1},
 		{QuestionID: q2ID, Answer: input},
 	})
+	if errors.Is(err, pinPkg.ErrAccountLocked) {
+		return h.formatLockedMessage(ctx, session), nil
+	}
 	if err != nil {
-		log.Printf("handlePINRecoveryQ2: VerifySecurityAnswers failed for %s: %v", phone.Redact(session.PhoneNumber), err)
+		slog.ErrorContext(ctx, "handlePINRecoveryQ2: VerifySecurityAnswers failed", slog.String("phone_number", phone.Redact(session.PhoneNumber)), slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 	if !ok {
@@ -2235,7 +2627,7 @@ func (h *USSDHandler) handlePINRecoveryConfirm(ctx context.Context, session *Ses
 	}
 
 	if err := h.pinService.ResetPIN(ctx, session.UserID, newPIN); err != nil {
-		log.Printf("handlePINRecoveryConfirm: ResetPIN failed: %v", err)
+		slog.ErrorContext(ctx, "handlePINRecoveryConfirm: ResetPIN failed", slog.Any("error", err))
 		return h.formatError(session.Language, "error"), nil
 	}
 

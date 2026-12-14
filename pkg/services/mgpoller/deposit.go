@@ -2,13 +2,17 @@ package mgpoller
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/moneygram"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/stellaranchor"
+	"github.com/Shamba-Records-Limited/microvault/pkg/stellar"
 	"github.com/Shamba-Records-Limited/microvault/pkg/utils"
 )
 
@@ -20,6 +24,7 @@ import (
 // one of the live states and whose repayment_next_poll_at is due.
 type RepaymentRecord struct {
 	LoanID        string
+	LoanReference string
 	SequenceID    string // = loans.ramp_sequence_id; the handle notifications use
 	MoneyGramTxID string // = loans.repayment_mg_tx_id
 
@@ -85,9 +90,9 @@ type RepaymentRecorder interface {
 	// USDC. loans.status deliberately does not move until the vault leg lands.
 	MarkFundsReceived(ctx context.Context, loanID string, tx *stellaranchor.Transaction) error
 
-	// MarkSettled records the confirmed treasury-to-vault leg. This is the
-	// transition that flips loans.status to repaid.
-	MarkSettled(ctx context.Context, loanID string, vaultTxHash string) error
+	// MarkSettled records the confirmed treasury-to-vault leg and the amount
+	// it repaid. This is the transition that flips loans.status to repaid.
+	MarkSettled(ctx context.Context, loanID string, vaultTxHash string, vaultAmountStroops int64) error
 
 	// MarkExpired releases the quote lock after the cash-in window elapsed
 	// without the borrower paying, returning the loan to its prior status.
@@ -115,12 +120,18 @@ type RepaymentRecorder interface {
 	// after each failure so the count survives a restart, which is what makes
 	// the escalation ceiling meaningful.
 	RecordVaultAttempt(ctx context.Context, loanID string, attempts int) error
+
+	// MarkVaultOutcomeUnknown parks a repayment whose repay_for may have
+	// landed, taking it out of the due set until ops verify it on-chain.
+	MarkVaultOutcomeUnknown(ctx context.Context, loanID string) error
 }
 
 // VaultRepayer settles the on-chain leg, treasury to vault, attributed to the
-// borrower.
+// borrower. It repays the loan's debt at the current borrow index, not the
+// borrower's quoted payoff: the service fee and any quote surplus stay with
+// the treasury.
 type VaultRepayer interface {
-	RepayForBorrower(ctx context.Context, loanID, borrowerAddress string, amountStroops int64) (txHash string, err error)
+	RepayForBorrower(ctx context.Context, loanID, borrowerAddress string) (txHash string, amountStroops int64, err error)
 }
 
 // RepaymentNotifier sends the borrower-facing messages for the cash-in rail.
@@ -130,19 +141,19 @@ type RepaymentNotifier interface {
 	// NotifyRepaymentReference carries MoneyGram's deposit reference once the
 	// borrower has committed in the webview. Without it they reach the counter
 	// with nothing to quote.
-	NotifyRepaymentReference(loanID, reference string) error
+	NotifyRepaymentReference(ctx context.Context, loanID, reference string) error
 
 	// NotifyRepaymentMoreInfo carries MoneyGram's transaction page instead,
 	// for the case where no reference has been issued. See sendPayInstructions.
-	NotifyRepaymentMoreInfo(loanID string) error
+	NotifyRepaymentMoreInfo(ctx context.Context, loanID string) error
 
-	NotifyRepaymentReceived(loanID string) error
-	NotifyRepaymentReminder(loanID string) error
-	NotifyRepaymentExpired(loanID string) error
+	NotifyRepaymentReceived(ctx context.Context, loanID string) error
+	NotifyRepaymentReminder(ctx context.Context, loanID string) error
+	NotifyRepaymentExpired(ctx context.Context, loanID string) error
 
 	// NotifyLoanRepaid confirms the treasury-to-vault leg confirmed and the
 	// loan is closed — sent once, right after MarkSettled records it.
-	NotifyLoanRepaid(loanID string) error
+	NotifyLoanRepaid(ctx context.Context, loanID string) error
 }
 
 // DepositDriver drives the borrower repayment cash-in state machine.
@@ -172,6 +183,8 @@ type DepositDriverDeps struct {
 	Alerts   AlertService
 	Config   PollerConfig
 	Logger   *slog.Logger
+	// DB gates each tick on an advisory lock; see RunnerDeps.DB. Optional.
+	DB *sql.DB
 }
 
 // NewDepositDriver validates the dependencies and returns a DepositDriver.
@@ -209,12 +222,15 @@ func NewDepositDriver(deps DepositDriverDeps) (*DepositDriver, error) {
 	}
 	// Two-step because the runner's Driver is the driver itself.
 	d.runner = NewRunner(RunnerDeps[RepaymentRecord]{
-		Direction: direction,
-		Interval:  cfg.DepositPollInterval,
-		MaxBatch:  cfg.DepositMaxBatch,
-		Fetcher:   FetchFunc[RepaymentRecord](fetcher.GetDueRepayments),
-		Driver:    d,
-		Logger:    d.logger,
+		Direction:     direction,
+		Interval:      cfg.DepositPollInterval,
+		MaxBatch:      cfg.DepositMaxBatch,
+		Fetcher:       FetchFunc[RepaymentRecord](fetcher.GetDueRepayments),
+		Driver:        d,
+		Logger:        d.logger,
+		DB:            deps.DB,
+		LoanID:        func(r RepaymentRecord) string { return r.LoanID },
+		LoanReference: func(r RepaymentRecord) string { return r.LoanReference },
 	})
 	return d, nil
 }
@@ -229,7 +245,7 @@ func (d *DepositDriver) poll(ctx context.Context) { d.runner.poll(ctx) }
 // Errors are logged but never abort the batch.
 func (d *DepositDriver) Drive(ctx context.Context, rec RepaymentRecord) {
 	if rec.MoneyGramTxID == "" {
-		d.logger.Warn("repayment has no MoneyGram transaction id, skipping",
+		d.logger.WarnContext(ctx, "repayment has no MoneyGram transaction id, skipping",
 			"loan_id", rec.LoanID, "sequence_id", rec.SequenceID)
 		return
 	}
@@ -237,7 +253,7 @@ func (d *DepositDriver) Drive(ctx context.Context, rec RepaymentRecord) {
 	childMemo := stellaranchor.ChildAccountMemo(d.client.TreasuryAddress(), rec.ChildAccountIndex)
 	tx, err := d.client.GetTransaction(ctx, childMemo, rec.MoneyGramTxID)
 	if err != nil {
-		d.logger.Error("GetTransaction failed",
+		d.logger.ErrorContext(ctx, "GetTransaction failed",
 			"loan_id", rec.LoanID, "mg_tx_id", rec.MoneyGramTxID, "error", err)
 		// Reschedule anyway: without this a transient MoneyGram outage would
 		// leave next_poll_at in the past and the row spinning every tick.
@@ -247,7 +263,7 @@ func (d *DepositDriver) Drive(ctx context.Context, rec RepaymentRecord) {
 
 	// Unconditional: every branch below can return without logging, which
 	// makes a parked transaction indistinguishable from a stalled poller.
-	d.logger.Info("MoneyGram deposit polled",
+	d.logger.InfoContext(ctx, "MoneyGram deposit polled",
 		"loan_id", rec.LoanID,
 		"mg_tx_id", rec.MoneyGramTxID,
 		"status", tx.Status,
@@ -267,7 +283,7 @@ func (d *DepositDriver) Drive(ctx context.Context, rec RepaymentRecord) {
 	}
 
 	if err := d.recorder.RecordDepositUpdate(ctx, rec.LoanID, tx); err != nil {
-		d.logger.Warn("failed to persist deposit update",
+		d.logger.WarnContext(ctx, "failed to persist deposit update",
 			"loan_id", rec.LoanID, "error", err)
 	}
 
@@ -300,7 +316,7 @@ func (d *DepositDriver) Drive(ctx context.Context, rec RepaymentRecord) {
 	case stellaranchor.StatusTooSmall, stellaranchor.StatusTooLarge:
 		// Our own floor should have kept us out of these. Alert as well as
 		// fail: it means the amount gate and MoneyGram's limits disagree.
-		d.alertOps("MoneyGram deposit outside anchor limits",
+		d.alertOps(ctx, "MoneyGram deposit outside anchor limits",
 			fmt.Sprintf("Loan %s: MG reported %s for a %d stroop payoff. Check the repayment amount gate against MG's deposit limits. Message: %s",
 				rec.LoanID, tx.Status, rec.PayoffStroops, tx.Message))
 		d.failRepayment(ctx, rec, fmt.Sprintf("MoneyGram reported %s", tx.Status))
@@ -309,9 +325,9 @@ func (d *DepositDriver) Drive(ctx context.Context, rec RepaymentRecord) {
 		d.failRepayment(ctx, rec, fmt.Sprintf("MoneyGram reported %s: %s", tx.Status, tx.Message))
 
 	case stellaranchor.StatusOnHold:
-		d.logger.Warn("MoneyGram deposit on hold",
+		d.logger.WarnContext(ctx, "MoneyGram deposit on hold",
 			"loan_id", rec.LoanID, "mg_tx_id", rec.MoneyGramTxID, "message", tx.Message)
-		d.alertOps("MoneyGram deposit on hold",
+		d.alertOps(ctx, "MoneyGram deposit on hold",
 			fmt.Sprintf("Loan %s: MG on_hold for additional checks. Message: %s",
 				rec.LoanID, tx.Message))
 		d.reschedule(ctx, rec, d.cfg.DepositActiveBackoff)
@@ -326,7 +342,7 @@ func (d *DepositDriver) Drive(ctx context.Context, rec RepaymentRecord) {
 		d.reschedule(ctx, rec, d.cfg.DepositActiveBackoff)
 
 	default:
-		d.logger.Warn("unexpected MoneyGram deposit status",
+		d.logger.WarnContext(ctx, "unexpected MoneyGram deposit status",
 			"loan_id", rec.LoanID, "status", tx.Status)
 		d.reschedule(ctx, rec, d.cfg.DepositIdleBackoff)
 	}
@@ -344,11 +360,11 @@ func (d *DepositDriver) handleIncomplete(ctx context.Context, rec RepaymentRecor
 
 	if d.shouldRemind(rec, tx, now) {
 		sent := d.notify("reminder", rec, func(n RepaymentNotifier) error {
-			return n.NotifyRepaymentReminder(rec.LoanID)
+			return n.NotifyRepaymentReminder(ctx, rec.LoanID)
 		})
 		if sent {
 			if err := d.recorder.MarkReminderSent(ctx, rec.LoanID); err != nil {
-				d.logger.Error("sent repayment reminder but could not record it, may resend next tick",
+				d.logger.ErrorContext(ctx, "sent repayment reminder but could not record it, may resend next tick",
 					"loan_id", rec.LoanID, "error", err)
 			}
 		}
@@ -410,69 +426,74 @@ func parseAnchorTime(s string) (time.Time, bool) {
 func (d *DepositDriver) handleCompleted(ctx context.Context, rec RepaymentRecord, tx *stellaranchor.Transaction) {
 	if rec.RepaymentStatus != repaymentFundsReceived {
 		if err := d.recorder.MarkFundsReceived(ctx, rec.LoanID, tx); err != nil {
-			d.logger.Error("failed to mark funds received, retrying next tick",
+			d.logger.ErrorContext(ctx, "failed to mark funds received, retrying next tick",
 				"loan_id", rec.LoanID, "error", err)
 			d.reschedule(ctx, rec, d.cfg.DepositActiveBackoff)
 			return
 		}
 		d.notify("received", rec, func(n RepaymentNotifier) error {
-			return n.NotifyRepaymentReceived(rec.LoanID)
+			return n.NotifyRepaymentReceived(ctx, rec.LoanID)
 		})
 	}
 
 	if rec.BorrowerAddress == "" {
 		// Without the borrower we could still call plain repay, but that would
 		// silently drop the attribution the whole rail exists to produce.
-		d.logger.Error("repayment has no borrower address, cannot attribute vault repay",
+		d.logger.ErrorContext(ctx, "repayment has no borrower address, cannot attribute vault repay",
 			"loan_id", rec.LoanID)
-		d.alertOps("Repayment missing borrower address",
+		d.alertOps(ctx, "Repayment missing borrower address",
 			fmt.Sprintf("Loan %s: funds received but no child account address to attribute repay_for. Vault leg withheld.", rec.LoanID))
 		d.reschedule(ctx, rec, d.cfg.DepositActiveBackoff)
 		return
 	}
 	if rec.PayoffStroops <= 0 {
-		d.logger.Error("repayment has no locked payoff, cannot repay vault",
+		d.logger.ErrorContext(ctx, "repayment has no locked payoff, cannot repay vault",
 			"loan_id", rec.LoanID, "payoff_stroops", rec.PayoffStroops)
-		d.alertOps("Repayment missing locked payoff",
+		d.alertOps(ctx, "Repayment missing locked payoff",
 			fmt.Sprintf("Loan %s: funds received but repayment_payoff_stroops is %d. Vault leg withheld.", rec.LoanID, rec.PayoffStroops))
 		d.reschedule(ctx, rec, d.cfg.DepositActiveBackoff)
 		return
 	}
 
-	// Record what arrived versus what was quoted. The repay still uses the
-	// quoted payoff — whether amount_out is net of the fee is unconfirmed.
-	d.checkDepositShortfall(rec, tx)
+	// Record what arrived versus what was quoted. The vault leg repays the
+	// loan's debt, which the treasury owes whatever arrived.
+	d.checkDepositShortfall(ctx, rec, tx)
 
-	hash, err := d.vault.RepayForBorrower(ctx, rec.LoanID, rec.BorrowerAddress, rec.PayoffStroops)
+	hash, repaid, err := d.vault.RepayForBorrower(ctx, rec.LoanID, rec.BorrowerAddress)
+	if OutcomeUnknown(err) {
+		d.vaultOutcomeUnknown(ctx, rec, err)
+		return
+	}
 	if err != nil {
 		d.vaultLegFailed(ctx, rec, err)
 		return
 	}
 
-	if err := d.recorder.MarkSettled(ctx, rec.LoanID, hash); err != nil {
+	if err := d.recorder.MarkSettled(ctx, rec.LoanID, hash, repaid); err != nil {
 		// The chain moved but the row did not. Loud, because the next tick
 		// would see funds_received again and could repay a second time.
-		d.logger.Error("CRITICAL: vault repay_for succeeded but settlement was not recorded",
+		d.logger.ErrorContext(ctx, "vault repay_for succeeded but settlement was not recorded",
 			"loan_id", rec.LoanID, "vault_tx_hash", hash, "error", err)
-		d.alertOps("Repayment settled on-chain but not recorded",
+		d.alertOps(ctx, "Repayment settled on-chain but not recorded",
 			fmt.Sprintf("Loan %s: repay_for landed as %s but the loan row was not updated. Do not let this loan be repaid again.", rec.LoanID, hash))
 		return
 	}
 
-	d.logger.Info("repayment settled",
+	d.logger.InfoContext(ctx, "repayment settled",
 		"loan_id", rec.LoanID,
 		"borrower", rec.BorrowerAddress,
-		"amount_stroops", rec.PayoffStroops,
+		"payoff_stroops", rec.PayoffStroops,
+		"vault_repaid_stroops", repaid,
 		"vault_tx_hash", hash)
 
 	d.notify("repaid", rec, func(n RepaymentNotifier) error {
-		return n.NotifyLoanRepaid(rec.LoanID)
+		return n.NotifyLoanRepaid(ctx, rec.LoanID)
 	})
 }
 
 // checkDepositShortfall compares what MoneyGram credited against the quote.
 // Reports only: a shortfall is a slow treasury drain, so it alerts.
-func (d *DepositDriver) checkDepositShortfall(rec RepaymentRecord, tx *stellaranchor.Transaction) {
+func (d *DepositDriver) checkDepositShortfall(ctx context.Context, rec RepaymentRecord, tx *stellaranchor.Transaction) {
 	arrived, ok := utils.ParseDecimalStroops(tx.AmountOut)
 	if !ok || arrived <= 0 {
 		d.logger.Warn("deposit completed without a readable amount_out",
@@ -492,7 +513,7 @@ func (d *DepositDriver) checkDepositShortfall(rec RepaymentRecord, tx *stellaran
 		feeTotal = tx.FeeDetails.Total
 	}
 
-	d.logger.Error("CRITICAL: deposit credited less than the quoted payoff",
+	d.logger.Error("deposit credited less than the quoted payoff",
 		"loan_id", rec.LoanID,
 		"arrived_stroops", arrived,
 		"payoff_stroops", rec.PayoffStroops,
@@ -501,7 +522,7 @@ func (d *DepositDriver) checkDepositShortfall(rec RepaymentRecord, tx *stellaran
 		"amount_out_asset", tx.AmountOutAsset,
 		"fee_total", feeTotal)
 
-	d.alertOps("Repayment deposit short of the quoted payoff",
+	d.alertOps(ctx, "Repayment deposit short of the quoted payoff",
 		fmt.Sprintf("Loan %s: MoneyGram credited %d stroops against a quoted payoff of %d — short by %d. "+
 			"The vault is being repaid the full payoff, so the treasury absorbs the difference. "+
 			"amount_out=%s %s, fee_total=%s.",
@@ -514,7 +535,7 @@ func (d *DepositDriver) checkDepositShortfall(rec RepaymentRecord, tx *stellaran
 func (d *DepositDriver) vaultLegFailed(ctx context.Context, rec RepaymentRecord, cause error) {
 	attempts := rec.VaultAttempts + 1
 
-	d.logger.Error("CRITICAL: vault repay_for failed — borrower USDC held in treasury",
+	d.logger.ErrorContext(ctx, "vault repay_for failed — borrower USDC held in treasury",
 		"loan_id", rec.LoanID,
 		"borrower", rec.BorrowerAddress,
 		"amount_stroops", rec.PayoffStroops,
@@ -525,14 +546,14 @@ func (d *DepositDriver) vaultLegFailed(ctx context.Context, rec RepaymentRecord,
 	if err := d.recorder.RecordVaultAttempt(ctx, rec.LoanID, attempts); err != nil {
 		// Losing the count is not fatal to the retry, but it does mean the
 		// ceiling may never be reached, so it is worth its own line.
-		d.logger.Error("failed to record vault repay attempt; escalation ceiling may not fire",
+		d.logger.ErrorContext(ctx, "failed to record vault repay attempt; escalation ceiling may not fire",
 			"loan_id", rec.LoanID, "attempts", attempts, "error", err)
 	}
 
 	// Attempts only ever increment, so equality fires exactly once. Alerting on
 	// >= instead would page ops on every subsequent tick.
 	if attempts == d.cfg.DepositVaultMaxAttempts {
-		d.alertOps("Repayment vault leg stuck",
+		d.alertOps(ctx, "Repayment vault leg stuck",
 			fmt.Sprintf("Loan %s: repay_for has failed %d times. The borrower paid, their USDC is on the treasury, "+
 				"and the loan is still open. Borrower %s, amount %d stroops. Last error: %v",
 				rec.LoanID, attempts, rec.BorrowerAddress, rec.PayoffStroops, cause))
@@ -545,6 +566,34 @@ func (d *DepositDriver) vaultLegFailed(ctx context.Context, rec RepaymentRecord,
 	d.reschedule(ctx, rec, backoff)
 }
 
+// OutcomeUnknown reports whether a submit error leaves open that the
+// transaction landed.
+func OutcomeUnknown(err error) bool {
+	return errors.Is(err, stellar.ErrSubmissionUnconfirmed) || errors.Is(err, stellar.ErrTransactionTimeout) ||
+		errors.Is(err, stellar.ErrUnknownTransactionStatus) || errors.Is(err, stellar.ErrContextCancelled)
+}
+
+// vaultOutcomeUnknown parks a repayment whose repay_for may have landed so it
+// is never resubmitted automatically.
+func (d *DepositDriver) vaultOutcomeUnknown(ctx context.Context, rec RepaymentRecord, cause error) {
+	d.logger.ErrorContext(ctx, "vault repay_for outcome unknown — parked for on-chain verification",
+		"loan_id", rec.LoanID,
+		"borrower", rec.BorrowerAddress,
+		"amount_stroops", rec.PayoffStroops,
+		"error", cause)
+
+	if err := d.recorder.MarkVaultOutcomeUnknown(ctx, rec.LoanID); err != nil {
+		d.logger.ErrorContext(ctx, "failed to park repayment with unknown vault outcome",
+			"loan_id", rec.LoanID, "error", err)
+		d.reschedule(ctx, rec, d.cfg.DepositVaultRetryBackoff)
+	}
+
+	d.alertOps(ctx, "Repayment vault leg outcome unknown",
+		fmt.Sprintf("Loan %s: repay_for of %d stroops for borrower %s may have landed (%v). "+
+			"The repayment is parked. Verify on-chain, then settle it with the tx hash or set repayment_status back to funds_received to retry.",
+			rec.LoanID, rec.PayoffStroops, rec.BorrowerAddress, cause))
+}
+
 // sendPayInstructionsOnce tells the borrower how to hand over the cash,
 // preferring the reference over the transaction page. See doc.go.
 func (d *DepositDriver) sendPayInstructionsOnce(ctx context.Context, rec RepaymentRecord, tx *stellaranchor.Transaction) {
@@ -554,34 +603,34 @@ func (d *DepositDriver) sendPayInstructionsOnce(ctx context.Context, rec Repayme
 
 	reference := strings.TrimSpace(tx.ExternalTransactionID)
 	if reference == "" && strings.TrimSpace(tx.MoreInfoURL) == "" {
-		d.logger.Debug("no deposit reference or transaction page yet",
+		d.logger.DebugContext(ctx, "no deposit reference or transaction page yet",
 			"loan_id", rec.LoanID, "status", tx.Status)
 		return
 	}
 
-	kind, send := "more_info", func(n RepaymentNotifier) error { return n.NotifyRepaymentMoreInfo(rec.LoanID) }
+	kind, send := "more_info", func(n RepaymentNotifier) error { return n.NotifyRepaymentMoreInfo(ctx, rec.LoanID) }
 	if reference != "" {
 		kind = "reference"
-		send = func(n RepaymentNotifier) error { return n.NotifyRepaymentReference(rec.LoanID, reference) }
+		send = func(n RepaymentNotifier) error { return n.NotifyRepaymentReference(ctx, rec.LoanID, reference) }
 	}
-	d.logger.Info("sending deposit pay instructions", "kind", kind, "loan_id", rec.LoanID)
+	d.logger.InfoContext(ctx, "sending deposit pay instructions", "kind", kind, "loan_id", rec.LoanID)
 
-	if !d.notifyPayInstructions(kind, rec, send) {
+	if !d.notifyPayInstructions(ctx, kind, rec, send) {
 		return
 	}
 	if err := d.recorder.MarkReferenceSent(ctx, rec.LoanID); err != nil {
-		d.logger.Error("sent deposit instructions but could not record it, may resend next tick",
+		d.logger.ErrorContext(ctx, "sent deposit instructions but could not record it, may resend next tick",
 			"loan_id", rec.LoanID, "error", err)
 	}
 }
 
 // notifyPayInstructions sends the message the borrower cannot pay without.
 // The marker is already spent, so a failure alerts rather than logs.
-func (d *DepositDriver) notifyPayInstructions(kind string, rec RepaymentRecord, send func(RepaymentNotifier) error) bool {
+func (d *DepositDriver) notifyPayInstructions(ctx context.Context, kind string, rec RepaymentRecord, send func(RepaymentNotifier) error) bool {
 	if d.notifier == nil {
 		d.logger.Error("no repayment notifier configured, borrower cannot be told how to pay",
 			"kind", kind, "loan_id", rec.LoanID)
-		d.alertOps("Repayment instructions not delivered",
+		d.alertOps(ctx, "Repayment instructions not delivered",
 			fmt.Sprintf("Loan %s: no notifier is wired.", rec.LoanID))
 		return false
 	}
@@ -597,29 +646,29 @@ func (d *DepositDriver) notifyPayInstructions(kind string, rec RepaymentRecord, 
 // expireRepayment releases the quote lock after the window elapsed.
 func (d *DepositDriver) expireRepayment(ctx context.Context, rec RepaymentRecord) {
 	if err := d.recorder.MarkExpired(ctx, rec.LoanID); err != nil {
-		d.logger.Error("failed to expire repayment, retrying next tick",
+		d.logger.ErrorContext(ctx, "failed to expire repayment, retrying next tick",
 			"loan_id", rec.LoanID, "error", err)
 		d.reschedule(ctx, rec, d.cfg.DepositIdleBackoff)
 		return
 	}
-	d.logger.Info("repayment window expired",
+	d.logger.InfoContext(ctx, "repayment window expired",
 		"loan_id", rec.LoanID, "expires_at", rec.ExpiresAt)
 	d.notify("expired", rec, func(n RepaymentNotifier) error {
-		return n.NotifyRepaymentExpired(rec.LoanID)
+		return n.NotifyRepaymentExpired(ctx, rec.LoanID)
 	})
 }
 
 // failRepayment ends the rail before any funds moved.
 func (d *DepositDriver) failRepayment(ctx context.Context, rec RepaymentRecord, reason string) {
 	if err := d.recorder.MarkFailed(ctx, rec.LoanID, reason); err != nil {
-		d.logger.Error("failed to mark repayment failed, retrying next tick",
+		d.logger.ErrorContext(ctx, "failed to mark repayment failed, retrying next tick",
 			"loan_id", rec.LoanID, "error", err)
 		d.reschedule(ctx, rec, d.cfg.DepositIdleBackoff)
 		return
 	}
-	d.logger.Info("repayment failed", "loan_id", rec.LoanID, "reason", reason)
+	d.logger.InfoContext(ctx, "repayment failed", "loan_id", rec.LoanID, "reason", reason)
 	d.notify("expired", rec, func(n RepaymentNotifier) error {
-		return n.NotifyRepaymentExpired(rec.LoanID)
+		return n.NotifyRepaymentExpired(ctx, rec.LoanID)
 	})
 }
 
@@ -630,7 +679,7 @@ func (d *DepositDriver) reschedule(ctx context.Context, rec RepaymentRecord, in 
 		in = defaultDepositActiveBackoff
 	}
 	if err := d.recorder.ScheduleNextPoll(ctx, rec.LoanID, d.now().Add(in)); err != nil {
-		d.logger.Warn("failed to schedule next poll",
+		d.logger.WarnContext(ctx, "failed to schedule next poll",
 			"loan_id", rec.LoanID, "in", in, "error", err)
 	}
 }
@@ -650,6 +699,6 @@ func (d *DepositDriver) notify(kind string, rec RepaymentRecord, send func(Repay
 	return true
 }
 
-func (d *DepositDriver) alertOps(subject, message string) {
-	alertOps(d.alerts, d.logger, subject, message)
+func (d *DepositDriver) alertOps(ctx context.Context, subject, message string) {
+	alerts.Raise(ctx, d.alerts, d.logger, subject, message)
 }

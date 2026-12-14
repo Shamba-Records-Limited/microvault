@@ -12,8 +12,7 @@ import (
 // Append-only — there is deliberately no Update path anywhere in this
 // codebase for this table. A compliance record that changes in place
 // cannot answer "what did we know on the day we approved this," which is
-// the only question that matters after an incident. See the source design
-// doc §12.
+// the only question that matters after an incident.
 type AddressScreening struct {
 	ID        string `json:"id" gorm:"type:uuid;primaryKey"`
 	AddressID string `json:"address_id" gorm:"column:address_id;type:uuid;not null;index"`
@@ -24,6 +23,11 @@ type AddressScreening struct {
 	EllipticScreeningID string `json:"elliptic_screening_id,omitempty" gorm:"column:elliptic_screening_id"`
 
 	ScreeningSource string `json:"screening_source" gorm:"column:screening_source;type:varchar(30);not null"`
+
+	// Provider is who screened ("elliptic", "merkle", "didit", or a
+	// "+"-joined list); ProviderRef is that provider's own handle.
+	Provider    string `json:"provider" gorm:"type:varchar(40);not null;default:elliptic"`
+	ProviderRef string `json:"provider_ref,omitempty" gorm:"column:provider_ref;type:varchar(120);not null;default:''"`
 
 	// RiskScore is nullable and never defaulted to zero — see
 	// compliance.Screening.RiskScore's doc comment on why a null score is

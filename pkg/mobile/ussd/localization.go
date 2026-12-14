@@ -115,6 +115,11 @@ func (l *InMemoryLocalizer) LoadStandardTranslations() {
 			"sw": "Huna mikopo ya kulipa",
 			"fr": "Vous n'avez pas de prets actifs à rembourser",
 		},
+		"loan_outstanding": {
+			"en": "You already have a loan. Repay it before requesting another.",
+			"sw": "Tayari una mkopo. Lipa kwanza kabla ya kuomba mwingine.",
+			"fr": "Vous avez déjà un pret. Remboursez-le avant d'en demander un autre.",
+		},
 		"no_loans": {
 			"en": "You have no loans",
 			"sw": "Huna mikopo",
@@ -240,6 +245,11 @@ func (l *InMemoryLocalizer) LoadStandardTranslations() {
 			"sw": "Weka kitambulisho chako:",
 			"fr": "Entrez votre pièce d'identité:",
 		},
+		"reg_credit_consent": {
+			"en": "Share your name, ID and phone number with our credit partner to check your loan limit?\n1. Yes\n2. No",
+			"sw": "Shiriki jina, kitambulisho na nambari ya simu na mshirika wetu wa mikopo ili kuangalia kikomo chako?\n1. Ndiyo\n2. Hapana",
+			"fr": "Partager votre nom, votre pièce d'identité et votre numéro avec notre partenaire de crédit pour vérifier votre limite?\n1. Oui\n2. Non",
+		},
 		"reg_national_id_required": {
 			"en": "National ID is required. Enter your national ID:",
 			"sw": "Kitambulisho kinahitajika. Weka kitambulisho chako:",
@@ -339,6 +349,16 @@ func (l *InMemoryLocalizer) LoadStandardTranslations() {
 		},
 
 		// ── Loan Flow ───────────────────────────────────────────────
+		"loan_choose_product": {
+			"en": "Choose a loan:",
+			"sw": "Chagua mkopo:",
+			"fr": "Choisissez un crédit:",
+		},
+		"loan_no_offers": {
+			"en": "No loan offers for you right now. Please try again later.",
+			"sw": "Hakuna mikopo kwako kwa sasa. Tafadhali jaribu tena baadaye.",
+			"fr": "Aucune offre de crédit pour vous pour le moment. Veuillez réessayer plus tard.",
+		},
 		"loan_amount_prompt": {
 			"en": "Enter amount to borrow in %s (min %.0f, max %.0f):",
 			"sw": "Weka kiasi cha kukopa kwa %s (chini %.0f, juu %.0f):",
@@ -364,6 +384,31 @@ func (l *InMemoryLocalizer) LoadStandardTranslations() {
 			"sw": "Kuchukua pesa kunaruhusu kiwango cha juu cha %s %.0f. Chagua pesa ya simu badala yake:",
 			"fr": "Le retrait en espèces autorise au plus %s %.0f. Choisissez plutot mobile money:",
 		},
+		"loan_cash_pickup_min_amount": {
+			"en": "Cash pickup needs at least %s %.0f. Enter a new amount:",
+			"sw": "Kuchukua pesa kunahitaji angalau %s %.0f. Weka kiasi kipya:",
+			"fr": "Le retrait en espèces exige au moins %s %.0f. Entrez un nouveau montant:",
+		},
+		"loan_cash_pickup_max_amount": {
+			"en": "Cash pickup allows at most %s %.0f. Enter a new amount:",
+			"sw": "Kuchukua pesa kunaruhusu kiwango cha juu cha %s %.0f. Weka kiasi kipya:",
+			"fr": "Le retrait en espèces autorise au plus %s %.0f. Entrez un nouveau montant:",
+		},
+		"pilot_closed": {
+			"en": "This service is in a closed pilot and this number is not approved. Contact support to join.",
+			"sw": "Huduma hii iko kwenye majaribio ya faragha na namba hii haijaidhinishwa. Wasiliana na msaada ili ujiunge.",
+			"fr": "Ce service est en pilote fermé et ce numéro n'est pas approuvé. Contactez le support pour rejoindre.",
+		},
+		"pilot_id_mismatch": {
+			"en": "This ID does not match the approval for this number. Enter your national ID:",
+			"sw": "Kitambulisho hiki hakilingani na idhini ya namba hii. Weka kitambulisho chako:",
+			"fr": "Cette pièce ne correspond pas à l'approbation de ce numéro. Entrez votre pièce d'identité:",
+		},
+		"pilot_suspended": {
+			"en": "Your access has been suspended. Please contact support.",
+			"sw": "Huduma yako imesimamishwa. Tafadhali wasiliana na msaada.",
+			"fr": "Votre accès a été suspendu. Veuillez contacter le support.",
+		},
 		// The terms and the PIN gate share one screen: entering the PIN is the
 		// act of accepting what is displayed above it. The back and home hints
 		// are appended by withNavHint rather than spelled out here.
@@ -371,6 +416,26 @@ func (l *InMemoryLocalizer) LoadStandardTranslations() {
 			"en": "Loan of %s %.0f for %d days\nEnter PIN to confirm:",
 			"sw": "Mkopo wa %s %.0f kwa siku %d\nWeka PIN kuthibitisha:",
 			"fr": "Pret de %s %.0f pour %d jours\nEntrez PIN pour confirmer:",
+		},
+		"loan_terms_rate": {
+			"en": "Interest up to %s%%/yr. Repay at most %s %.0f by %s.",
+			"sw": "Riba hadi %s%%/mwaka. Lipa hadi %s %.0f kufikia %s.",
+			"fr": "Taux max %s%%/an. Remboursez max %s %.0f avant le %s.",
+		},
+		"loan_terms_late": {
+			"en": "Late: +%s%%/yr at day %s; +%s%%/yr more at day %d.",
+			"sw": "Kuchelewa: +%s%%/mwaka siku %s; +%s%%/mwaka zaidi siku %d.",
+			"fr": "Retard: +%s%%/an aux jours %s; +%s%%/an de plus au jour %d.",
+		},
+		"loan_terms_accept": {
+			"en": "1. Accept",
+			"sw": "1. Kubali",
+			"fr": "1. Accepter",
+		},
+		"loan_confirm_summary_fee": {
+			"en": "Loan of %s %.0f for %d days\nFee %s %.0f, you receive %s %.0f\nEnter PIN to confirm:",
+			"sw": "Mkopo wa %s %.0f kwa siku %d\nAda %s %.0f, utapokea %s %.0f\nWeka PIN kuthibitisha:",
+			"fr": "Pret de %s %.0f pour %d jours\nFrais %s %.0f, vous recevez %s %.0f\nEntrez PIN pour confirmer:",
 		},
 		"loan_confirm_pin_format": {
 			"en": "Enter your 4-digit PIN.",
@@ -436,6 +501,21 @@ func (l *InMemoryLocalizer) LoadStandardTranslations() {
 			"en": "Get PayBill details",
 			"sw": "Pata maelezo ya PayBill",
 			"fr": "Obtenir les details PayBill",
+		},
+		"repay_rail_with_fee": {
+			"en": "%s: %s incl. fee",
+			"sw": "%s: %s pamoja na ada",
+			"fr": "%s: %s frais inclus",
+		},
+		"repay_mpesa_sent_fee": {
+			"en": "An M-Pesa request for %s incl. fee was sent to your phone. Enter your PIN to pay.",
+			"sw": "Ombi la M-Pesa la %s pamoja na ada limetumwa kwa simu yako. Weka PIN yako kulipa.",
+			"fr": "Une demande M-Pesa de %s frais inclus a ete envoyee a votre telephone. Entrez votre PIN pour payer.",
+		},
+		"repay_airtel_sent_fee": {
+			"en": "An Airtel Money request for %s incl. fee was sent to your phone. Enter your PIN to pay.",
+			"sw": "Ombi la Airtel Money la %s pamoja na ada limetumwa kwa simu yako. Weka PIN yako kulipa.",
+			"fr": "Une demande Airtel Money de %s frais inclus a ete envoyee a votre telephone. Entrez votre PIN pour payer.",
 		},
 		"repay_mpesa_sent": {
 			"en": "An M-Pesa request for %s was sent to your phone. Enter your PIN to pay.",

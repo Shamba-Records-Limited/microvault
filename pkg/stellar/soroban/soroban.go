@@ -2,19 +2,30 @@ package soroban
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"time"
+
+	"go.opentelemetry.io/otel/metric"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/Shamba-Records-Limited/microvault/pkg/telemetry"
 
 	"github.com/samber/oops"
 
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
+	"github.com/stellar/go-stellar-sdk/protocols/stellarcore"
 	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/txnbuild"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/rpc"
+	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/sourcelock"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/types"
 )
 
@@ -43,10 +54,15 @@ type Service interface {
 	GetTreasuryAddress(ctx context.Context) (string, error)
 	GetTotalBorrowed(ctx context.Context) (int64, error)
 	GetAvailableLiquidity(ctx context.Context) (int64, error)
+	GetFreeLiquidity(ctx context.Context) (int64, error)
 	GetTotalManagedAssets(ctx context.Context) (int64, error)
 	GetUtilizationRate(ctx context.Context) (int64, error)
 	GetBorrowAPR(ctx context.Context) (int64, error)
-	GetBorrowIndex(ctx context.Context) (int64, error)
+	GetBorrowIndex(ctx context.Context) (types.I128, error)
+	GetQueuedShares(ctx context.Context) (types.I128, error)
+	GetQueuedAssets(ctx context.Context) (int64, error)
+	GetMinQueueAssets(ctx context.Context) (int64, error)
+	GetMaxBorrowRate(ctx context.Context) (*types.I128, error)
 	IsUserLocked(ctx context.Context, userAddress string) (bool, error)
 	IsAllowed(ctx context.Context, userAddress string) (bool, error)
 	// ComplianceRole returns the address authorized to call
@@ -55,6 +71,12 @@ type Service interface {
 	// AllowlistEnforced reports whether the vault currently blocks
 	// deposits/mints/transfers involving an unallowlisted address.
 	AllowlistEnforced(ctx context.Context) (bool, error)
+	// ExitDeadline returns when a revoked or frozen depositor's withdraw
+	// window closes, or nil if none is set.
+	ExitDeadline(ctx context.Context, address string) (*time.Time, error)
+	// IsFrozen reports whether the address's exit window has closed.
+	IsFrozen(ctx context.Context, address string) (bool, error)
+	WithdrawGracePeriod(ctx context.Context) (time.Duration, error)
 	GetLockPeriod(ctx context.Context) (uint64, error)
 	GetRemainingLockTime(ctx context.Context, userAddress string) (uint64, error)
 	IsPaused(ctx context.Context) (bool, error)
@@ -65,6 +87,8 @@ type Service interface {
 	RepayForVault(ctx context.Context, req types.RepayForRequest) (*types.RepayResponse, error)
 	BumpYield(ctx context.Context, req types.BumpYieldRequest) (*types.BumpYieldResponse, error)
 	AccrueInterest(ctx context.Context) error
+	// ProcessQueue is permissionless on-chain; it signs with the admin key.
+	ProcessQueue(ctx context.Context, maxEntries uint32) (*types.ProcessQueueResponse, error)
 
 	// Admin Operations
 	PauseVault(ctx context.Context) error
@@ -74,12 +98,14 @@ type Service interface {
 	SetLockPeriod(ctx context.Context, periodSeconds uint64) error
 
 	// Compliance Operations — see compliance.go. These sign with the
-	// compliance role key, not the admin key, per the source design doc
-	// §9's "keeps the freeze key away from the configuration key". A
+	// compliance role key, not the admin key, which keeps the freeze key
+	// away from the configuration key. A
 	// Service constructed without WithComplianceRole errors clearly on
 	// these rather than falling back to another key.
 	AllowDepositor(ctx context.Context, address string) error
 	DisallowDepositor(ctx context.Context, address string) error
+	FreezeDepositor(ctx context.Context, address string) error
+	ExtendExitDeadline(ctx context.Context, address string, deadline time.Time) error
 	// WithComplianceRole sets the signing key for AllowDepositor/
 	// DisallowDepositor and returns the same Service, so a caller that
 	// doesn't need compliance calls (most of them — five existing
@@ -196,6 +222,7 @@ func (s *service) buildInvokeContractOp(functionName string, args []xdr.ScVal) (
 }
 
 // simulateContractCall simulates a contract call and returns the response
+// Simulation ignores the sequence number, so the source account is not loaded.
 func (s *service) simulateContractCall(
 	ctx context.Context,
 	sourceAddress string,
@@ -203,14 +230,8 @@ func (s *service) simulateContractCall(
 ) (*protocol.SimulateTransactionResponse, error) {
 	errb := coreErr("simulate").With(pkgErrors.AttrAddress, sourceAddress)
 
-	sourceAccount, err := s.rpcClient.LoadAccount(ctx, sourceAddress)
-	if err != nil {
-		return nil, errb.Code(pkgErrors.CodeTransportFailed).
-			Wrapf(err, "could not load the source account")
-	}
-
 	tx, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
-		SourceAccount:        sourceAccount,
+		SourceAccount:        &txnbuild.SimpleAccount{AccountID: sourceAddress},
 		IncrementSequenceNum: true,
 		BaseFee:              txnbuild.MinBaseFee,
 		Preconditions: txnbuild.Preconditions{
@@ -240,48 +261,29 @@ func (s *service) simulateContractCall(
 	return &simResp, nil
 }
 
-// submitContractTransaction submits a signed contract transaction and returns
-// the full GetTransactionResponse so callers can inspect result metadata and events.
-func (s *service) submitContractTransaction(
-	ctx context.Context,
-	signerKP *keypair.Full,
-	op *txnbuild.InvokeHostFunction,
-	simResp *protocol.SimulateTransactionResponse,
-) (protocol.GetTransactionResponse, error) {
-	empty := protocol.GetTransactionResponse{}
-	errb := coreErr("submit").With(pkgErrors.AttrAddress, signerKP.Address())
-
-	sourceAccount, err := s.rpcClient.LoadAccount(ctx, signerKP.Address())
-	if err != nil {
-		return empty, errb.Code(pkgErrors.CodeTransportFailed).
-			Wrapf(err, "could not load the source account")
-	}
-
-	// Extract auth entries from simulation results
+// applySimulation copies the simulated auth entries and Soroban data onto op,
+// padding the instruction budget and resource fee, and returns the
+// transaction fee to set. Simulated CPU can undershoot actual execution when
+// ledger state drifts between simulate and submit, failing with
+// scecExceededLimit; unused resource fee is refunded on-chain.
+func applySimulation(op *txnbuild.InvokeHostFunction, simResp *protocol.SimulateTransactionResponse) (int64, error) {
 	var authEntries []xdr.SorobanAuthorizationEntry
 	if len(simResp.Results) > 0 && simResp.Results[0].AuthXDR != nil {
 		for _, authXDR := range *simResp.Results[0].AuthXDR {
 			var auth xdr.SorobanAuthorizationEntry
 			if err := xdr.SafeUnmarshalBase64(authXDR, &auth); err != nil {
-				return empty, errb.Code(pkgErrors.CodeDecodeFailed).
-					Wrapf(err, "could not decode a simulation auth entry")
+				return 0, fmt.Errorf("decode simulation auth entry: %w", err)
 			}
 			authEntries = append(authEntries, auth)
 		}
 	}
-
-	// Set auth from simulation
 	op.Auth = authEntries
 
-	// Parse Soroban data and pad the instruction budget before submit:
-	// simulated CPU can undershoot actual execution when ledger state drifts
-	// between simulate and submit, failing with scecExceededLimit.
 	resourceFee := simResp.MinResourceFee
 	if simResp.TransactionDataXDR != "" {
 		var transactionData xdr.SorobanTransactionData
 		if err := xdr.SafeUnmarshalBase64(simResp.TransactionDataXDR, &transactionData); err != nil {
-			return empty, errb.Code(pkgErrors.CodeDecodeFailed).
-				Wrapf(err, "could not decode the simulated transaction data")
+			return 0, fmt.Errorf("decode simulated transaction data: %w", err)
 		}
 		transactionData.Resources.Instructions = xdr.Uint32(
 			uint64(transactionData.Resources.Instructions) * (100 + sorobanInstructionPadPct) / 100)
@@ -293,9 +295,63 @@ func (s *service) submitContractTransaction(
 			SorobanData: &transactionData,
 		}
 	}
+	return int64(txnbuild.MinBaseFee) + resourceFee, nil
+}
 
-	// Inclusion fee + padded resource fee; unused resource fee is refunded.
-	fee := int64(txnbuild.MinBaseFee) + resourceFee
+// maxBadSeqAttempts bounds resubmission after txBadSeq. The source lock
+// should make it unreachable; it covers a submission from outside this
+// codebase with the same key, such as a manual admin operation.
+const maxBadSeqAttempts = 3
+
+// submitContractTransaction submits a signed contract transaction and returns
+// the full GetTransactionResponse so callers can inspect result metadata and
+// events. Submissions from one signer are serialised from loading its
+// sequence number to the result.
+func (s *service) submitContractTransaction(
+	ctx context.Context,
+	signerKP *keypair.Full,
+	op *txnbuild.InvokeHostFunction,
+	simResp *protocol.SimulateTransactionResponse,
+	onSigned signedHook,
+) (protocol.GetTransactionResponse, error) {
+	var resp protocol.GetTransactionResponse
+	err := sourcelock.Hold(ctx, signerKP.Address(), func(ctx context.Context) error {
+		for attempt := 1; ; attempt++ {
+			r, badSeq, err := s.submitOnce(ctx, signerKP, op, simResp, onSigned)
+			if badSeq && attempt < maxBadSeqAttempts {
+				s.logger.WarnContext(ctx, "contract transaction rejected for its sequence number; resubmitting",
+					slog.String(pkgErrors.AttrAddress, signerKP.Address()), slog.Int("attempt", attempt))
+				continue
+			}
+			resp = r
+			return err
+		}
+	})
+	return resp, err
+}
+
+// submitOnce loads the signer's sequence number, signs and submits once.
+// badSeq reports a txBadSeq rejection, which a fresh load can clear.
+func (s *service) submitOnce(
+	ctx context.Context,
+	signerKP *keypair.Full,
+	op *txnbuild.InvokeHostFunction,
+	simResp *protocol.SimulateTransactionResponse,
+	onSigned signedHook,
+) (_ protocol.GetTransactionResponse, badSeq bool, _ error) {
+	empty := protocol.GetTransactionResponse{}
+	errb := coreErr("submit").With(pkgErrors.AttrAddress, signerKP.Address())
+
+	sourceAccount, err := s.rpcClient.LoadAccount(ctx, signerKP.Address())
+	if err != nil {
+		return empty, false, errb.Code(pkgErrors.CodeTransportFailed).
+			Wrapf(err, "could not load the source account")
+	}
+
+	fee, err := applySimulation(op, simResp)
+	if err != nil {
+		return empty, false, errb.Code(pkgErrors.CodeDecodeFailed).Wrapf(err, "could not apply the simulation")
+	}
 
 	tx, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
 		SourceAccount:        sourceAccount,
@@ -307,15 +363,28 @@ func (s *service) submitContractTransaction(
 		Operations: []txnbuild.Operation{op},
 	})
 	if err != nil {
-		return empty, errb.Code(pkgErrors.CodeBuildFailed).
+		return empty, false, errb.Code(pkgErrors.CodeBuildFailed).
 			Wrapf(err, "could not build the contract transaction")
 	}
 
 	// Sign transaction
 	tx, err = tx.Sign(s.networkPassphrase, signerKP)
 	if err != nil {
-		return empty, errb.Code(pkgErrors.CodeBuildFailed).
+		return empty, false, errb.Code(pkgErrors.CodeBuildFailed).
 			Wrapf(err, "could not sign the contract transaction")
+	}
+
+	if onSigned != nil {
+		txHash, err := tx.HashHex(s.networkPassphrase)
+		if err != nil {
+			return empty, false, errb.Code(pkgErrors.CodeBuildFailed).
+				Wrapf(err, "could not hash the signed contract transaction")
+		}
+		validUntil := time.Unix(tx.Timebounds().MaxTime, 0)
+		if err := onSigned(ctx, txHash, validUntil); err != nil {
+			return empty, false, errb.Code(pkgErrors.CodeStateWriteFailed).With(pkgErrors.AttrTxHash, txHash).
+				Wrapf(err, "signed transaction could not be recorded; not submitted")
+		}
 	}
 
 	// Submit
@@ -324,8 +393,20 @@ func (s *service) submitContractTransaction(
 		Transaction: txXDR,
 	})
 	if err != nil {
-		return empty, errb.Code(pkgErrors.CodeSubmitFailed).
-			Wrapf(err, "could not submit the contract transaction")
+		// The node may have accepted the transaction before the call failed.
+		return empty, false, errb.Code(pkgErrors.CodeSubmitFailed).
+			Wrapf(fmt.Errorf("%w: %w", types.ErrSubmissionUnconfirmed, err), "could not submit the contract transaction")
+	}
+
+	// ERROR and TRY_AGAIN_LATER mean stellar-core did not admit the
+	// transaction, so it can never land; polling would only wait out the
+	// timeout and report an outcome that is in fact known.
+	switch sendResp.Status {
+	case stellarcore.TXStatusError:
+		return empty, rpc.IsBadSeq(sendResp.ErrorResultXDR), rpc.RejectionError(errb, sendResp)
+	case stellarcore.TXStatusTryAgainLater:
+		return empty, false, errb.Code(pkgErrors.CodeSubmitFailed).With(pkgErrors.AttrTxHash, sendResp.Hash).
+			Wrapf(types.ErrStellarCoreOverloaded, "stellar-core did not admit the contract transaction")
 	}
 
 	// Poll for result
@@ -333,11 +414,11 @@ func (s *service) submitContractTransaction(
 	pollCfg.Logger = s.logger
 	txResp, err := rpc.PollTransaction(ctx, s.rpcClient, sendResp.Hash, pollCfg)
 	if err != nil {
-		return txResp, err
+		return txResp, false, err
 	}
 
 	if txResp.Status != protocol.TransactionStatusSuccess {
-		return txResp, errb.
+		return txResp, false, errb.
 			Code(pkgErrors.CodeSubmitFailed).
 			With(pkgErrors.AttrTxHash, sendResp.Hash).
 			With("status", txResp.Status).
@@ -348,8 +429,12 @@ func (s *service) submitContractTransaction(
 	// PollTransaction cannot supply it. sendResp.Hash is the canonical hash from
 	// submission — stamp it back on so callers return a real TxHash.
 	txResp.TransactionHash = sendResp.Hash
-	return txResp, nil
+	return txResp, false, nil
 }
+
+var invocationDuration, _ = telemetry.Meter().Float64Histogram("microvault.soroban.invocation.duration",
+	metric.WithUnit("s"),
+	metric.WithDescription("Duration of a signed Soroban contract invocation from build to confirmed result, by contract function and outcome."))
 
 // invokeSigned builds, simulates and submits one signed contract call. errb
 // supplies the caller's attributes so every failure below carries the same
@@ -360,6 +445,45 @@ func (s *service) invokeSigned(
 	fnName string,
 	args []xdr.ScVal,
 	errb oops.OopsErrorBuilder,
+) (*protocol.GetTransactionResponse, error) {
+	return s.invokeSignedHooked(ctx, signerKP, fnName, args, errb, nil)
+}
+
+// invokeSignedHooked is invokeSigned with a hook run between signing and
+// submission.
+func (s *service) invokeSignedHooked(
+	ctx context.Context,
+	signerKP *keypair.Full,
+	fnName string,
+	args []xdr.ScVal,
+	errb oops.OopsErrorBuilder,
+	onSigned signedHook,
+) (*protocol.GetTransactionResponse, error) {
+	ctx, span := telemetry.Tracer().Start(ctx, "soroban."+fnName,
+		trace.WithAttributes(attribute.String(pkgErrors.AttrContractFunction, fnName)))
+	defer span.End()
+	start := time.Now()
+	resp, err := s.invokeSignedTx(ctx, signerKP, fnName, args, errb, onSigned)
+	invocationDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(
+		attribute.String(pkgErrors.AttrContractFunction, fnName), attribute.String("outcome", telemetry.Outcome(err))))
+	if resp != nil {
+		span.SetAttributes(attribute.String(pkgErrors.AttrTxHash, resp.TransactionHash))
+	}
+	telemetry.RecordError(span, err)
+	return resp, err
+}
+
+// signedHook is types.RepayRequest.OnSigned as the submit path sees it.
+type signedHook func(ctx context.Context, txHash string, validUntil time.Time) error
+
+// invokeSignedTx is invokeSigned without the span.
+func (s *service) invokeSignedTx(
+	ctx context.Context,
+	signerKP *keypair.Full,
+	fnName string,
+	args []xdr.ScVal,
+	errb oops.OopsErrorBuilder,
+	onSigned signedHook,
 ) (*protocol.GetTransactionResponse, error) {
 	op, err := s.buildInvokeContractOp(fnName, args)
 	if err != nil {
@@ -375,7 +499,7 @@ func (s *service) invokeSigned(
 	// not a transport failure. Wrapping the sentinel is what lets callers use
 	// errors.Is rather than matching on the message.
 	if simResp.Error != "" {
-		s.logger.Error("contract simulation rejected the call",
+		s.logger.ErrorContext(ctx, "contract simulation rejected the call",
 			"contract_function", fnName, "simulation_error", simResp.Error)
 		return nil, errb.
 			Code(pkgErrors.CodeSimulationRejected).
@@ -383,7 +507,7 @@ func (s *service) invokeSigned(
 			Wrapf(types.ErrSimulationFailed, "contract simulation rejected the call")
 	}
 
-	txResp, err := s.submitContractTransaction(ctx, signerKP, op, simResp)
+	txResp, err := s.submitContractTransaction(ctx, signerKP, op, simResp, onSigned)
 	if err != nil {
 		return nil, errb.Code(pkgErrors.CodeSubmitFailed).Wrapf(err, "could not submit contract transaction")
 	}

@@ -14,13 +14,14 @@ settling their debt without ever holding crypto.
 | Provider | Doc | Rail | Status |
 |---|---|---|---|
 | MoneyGram | [moneygram.md](./moneygram.md) | SEP-24 anchor cash-in at an agent | Wired end to end |
-| YellowCard | [../offramp/yellowcard.md](../offramp/yellowcard.md) | Mobile-money collections | Client only, no consumer |
-| Fonbnk | [../offramp/fonbnk.md](../offramp/fonbnk.md) | Mobile-money STK push | Client only, no consumer |
+| Chipper | [chipper.md](./chipper.md) | Mobile money in, USDC on Stellar out (one order) | Wired; on with `REPAYMENT_RAIL=chipper` |
+| YellowCard | [yellowcard.md](./yellowcard.md) | Mobile money in, USDC on Stellar out (direct-settlement receive) | Package only, not wired |
+| Fonbnk | [fonbnk.md](./fonbnk.md) | Mobile money STK push in, USDC on Stellar out (server-to-server order) | Package only, not wired |
 
-YellowCard collections and Fonbnk on-ramp orders are both callable today, but
-nothing in the platform drives them: only MoneyGram cash-in is wired to a
-consumer. Both are documented alongside their off-ramp direction, since each is
-one client covering both.
+MoneyGram cash-in and Chipper orders are wired to repayments. The other
+providers can be called from their packages, and each package documents what it needs from the
+channel that drives it. Those needs are why they are not wired: the USSD
+channel holds no payer email or client IP, and a web or app channel would.
 
 ## The big ideas
 
@@ -57,3 +58,5 @@ one client covering both.
 - **Code references** are clickable links to the file (the function name is
   given alongside, since links resolve to the file, not the line). Some links
   point into the sibling credit module, which owns the loan database.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

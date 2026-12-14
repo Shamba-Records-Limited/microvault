@@ -45,7 +45,7 @@ For the authoritative reference on each crate, see its crates.io page (linked ab
 
 | Doc | Read this when you want to… |
 |---|---|
-| [Vault](./vault.md) | Integrate as a depositor, treasury operator, or wallet. Full surface of the Vault contract: deposit/withdraw, borrow/repay, views, events, errors, constants. |
+| [Vault](./vault.md) | Integrate as a depositor, treasury operator, or wallet. Full surface of the Vault contract: deposit/withdraw, borrow/repay, the compliance allowlist and exit grace period, views, events, errors, constants. |
 | [TimelockController](./timelock-controller.md) | Propose, execute, or cancel governance operations. Operation lifecycle, role model, scheduling and execution semantics. |
 | [Operations](./operations.md) | Build, deploy, upgrade, or run admin workflows. Copy-pasteable `stellar` CLI commands for the schedule ----> wait ----> execute pattern. |
 
@@ -54,3 +54,5 @@ For the authoritative reference on each crate, see its crates.io page (linked ab
 - All CLI examples use the [Stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli) and assume the env vars defined in [Operations § Prerequisites](./operations.md#prerequisites) (`$VAULT_ID`, `$TIMELOCK_ID`, `$NETWORK`, `$DEPLOYER`, `$TREASURY`, `$GUARDIAN`, `$USDC_ID`, `$RPC_URL`, `$DEPOSITOR`, `$CHILD_ACCOUNT`).
 - Amounts are quoted in **stroops of the underlying asset** (USDC has 7 decimals: `10_000_000` stroops = 1 USDC). Share token amounts use 13 decimals (USDC's 7 plus the vault's 6-decimal offset).
 - The Vault's lock period is measured in **seconds** (ledger timestamp). The TimelockController's `min_delay` and per-op `delay` are measured in **ledger sequence counts** (~5 s/ledger). The two units are different. See the critical-notes section in each doc.
+
+The general rules for contributing (branches, commits, lint, the CLA) are in [CONTRIBUTING.md](../../CONTRIBUTING.md).

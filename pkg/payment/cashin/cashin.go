@@ -13,6 +13,7 @@ const (
 	ProviderMpesa     ProviderID = "mpesa"
 	ProviderMoneyGram ProviderID = "moneygram"
 	ProviderAirtel    ProviderID = "airtel"
+	ProviderChipper   ProviderID = "chipper"
 )
 
 // CollectionMethod selects how the payer is reached. Empty is treated as
@@ -96,7 +97,10 @@ type Request struct {
 // PromptRequest carries the inputs to push a payment request to the payer's
 // handset.
 type PromptRequest struct {
-	LoanID    string
+	LoanID string
+	// Network is the network the borrower chose to pay from; empty means
+	// ProviderMpesa. Only a collector serving several networks reads it.
+	Network   ProviderID
 	Payer     string
 	AmountKES int64
 	// AmountUSDCStroops is the same payoff AmountKES was converted from, in
@@ -105,8 +109,11 @@ type PromptRequest struct {
 	// so later settlement compares against the figure that was actually
 	// quoted, not a value re-derived after interest has kept accruing.
 	AmountUSDCStroops int64
-	AccountReference  string
-	CallbackURL       string
+	// PenaltyStroops is the penalty part of AmountUSDCStroops, locked with it
+	// so settlement can route it to the reserve.
+	PenaltyStroops   int64
+	AccountReference string
+	CallbackURL      string
 }
 
 // ProviderRef identifies an in-flight transaction enough to look it up.
@@ -135,6 +142,11 @@ type Result struct {
 type PromptResult struct {
 	LoanID    string
 	Reference string
+
+	// AmountMinor and Currency are what the payer's prompt asks for, fees
+	// included, when the provider reports it. Zero means unknown.
+	AmountMinor int64
+	Currency    string
 
 	// Provider carries provider-specific identifiers (e.g. M-Pesa CheckoutRequestID).
 	Provider ProviderPayload

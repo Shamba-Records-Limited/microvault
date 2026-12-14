@@ -80,6 +80,20 @@ func (f *fakeRepo) ApproveKYB(_ context.Context, id, actor string) error {
 	return nil
 }
 
+func (f *fakeRepo) ReinstateAddress(context.Context, string) error { return nil }
+
+func (f *fakeRepo) UnfreezeAddress(context.Context, string) error { return nil }
+
+func (f *fakeRepo) UpdateDetails(_ context.Context, id string, d repository.CounterpartyDetails) error {
+	cp, ok := f.counterparties[id]
+	if !ok {
+		return repository.ErrCounterpartyNotFound
+	}
+	cp.LegalName, cp.RegistrationNumber, cp.Jurisdiction = d.LegalName, d.RegistrationNumber, d.Jurisdiction
+	cp.AddressLine1, cp.AddressLine2, cp.City, cp.Region, cp.PostalCode = d.AddressLine1, d.AddressLine2, d.City, d.Region, d.PostalCode
+	return nil
+}
+
 func (f *fakeRepo) RejectKYB(_ context.Context, id, _ string) error {
 	cp, ok := f.counterparties[id]
 	if !ok {
@@ -138,7 +152,7 @@ func (f *fakeRepo) CountAddressesByStatus(_ context.Context, statuses []string) 
 	return int64(len(addrs)), nil
 }
 
-func (f *fakeRepo) ApproveAddress(_ context.Context, id, actor, reason string) error {
+func (f *fakeRepo) ApproveAddress(_ context.Context, id, actor, reason string, _ time.Time) error {
 	addr, ok := f.addresses[id]
 	if !ok {
 		return repository.ErrCounterpartyAddressNotFound
@@ -171,6 +185,58 @@ func (f *fakeRepo) RevokeAddress(_ context.Context, id, actor, reason string) er
 	return nil
 }
 
+func (f *fakeRepo) FreezeAddress(_ context.Context, id, actor, reason string) error {
+	addr, ok := f.addresses[id]
+	if !ok {
+		return repository.ErrCounterpartyAddressNotFound
+	}
+	now := time.Now()
+	addr.FrozenBy, addr.FrozenAt = &actor, &now
+	if addr.RevokedAt == nil {
+		addr.RevokedBy, addr.RevokedAt = &actor, &now
+	}
+	addr.OverrideReason = &reason
+	return nil
+}
+
+func (f *fakeRepo) ListAddressesNeedingOnchainFreeze(_ context.Context, limit int) ([]*models.CounterpartyAddress, error) {
+	var out []*models.CounterpartyAddress
+	for _, a := range f.addresses {
+		if a.FrozenAt != nil && a.OnchainState != models.OnchainStateFrozen {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeRepo) SetExitDeadline(_ context.Context, address string, deadline *time.Time) error {
+	for _, a := range f.addresses {
+		if a.Address == address {
+			a.ExitDeadline = deadline
+			a.ExitWarningLevel = 0
+		}
+	}
+	return nil
+}
+
+func (f *fakeRepo) ListExitWindowsClosing(_ context.Context, before time.Time, level, limit int) ([]*models.CounterpartyAddress, error) {
+	var out []*models.CounterpartyAddress
+	now := time.Now()
+	for _, a := range f.addresses {
+		if a.ExitDeadline != nil && a.ExitDeadline.After(now) && !a.ExitDeadline.After(before) && a.ExitWarningLevel < level {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeRepo) SetExitWarningLevel(_ context.Context, id string, level int) error {
+	if a, ok := f.addresses[id]; ok {
+		a.ExitWarningLevel = level
+	}
+	return nil
+}
+
 func (f *fakeRepo) ListScreeningsByAddress(_ context.Context, addressID string) ([]*models.AddressScreening, error) {
 	var out []*models.AddressScreening
 	for _, s := range f.screenings {
@@ -193,12 +259,12 @@ func (f *fakeRepo) RecordScreening(_ context.Context, screening *models.AddressS
 	}
 	if newStatus != nil {
 		addr.Status = *newStatus
+		addr.ExpiresAt = expiresAt
 	}
 	if newOnchainState != nil {
 		addr.OnchainState = *newOnchainState
 	}
 	addr.LastScreeningID = &screening.ID
-	addr.ExpiresAt = expiresAt
 	return nil
 }
 
@@ -215,7 +281,7 @@ func (f *fakeRepo) ListAddressesNeedingOnchainAllow(_ context.Context, limit int
 func (f *fakeRepo) ListAddressesNeedingOnchainRevoke(_ context.Context, limit int) ([]*models.CounterpartyAddress, error) {
 	var out []*models.CounterpartyAddress
 	for _, a := range f.addresses {
-		if a.RevokedAt != nil && a.OnchainState != models.OnchainStateRevoked {
+		if a.RevokedAt != nil && a.FrozenAt == nil && a.OnchainState != models.OnchainStateRevoked {
 			out = append(out, a)
 		}
 	}
@@ -421,10 +487,12 @@ func TestService_ScreenAndRecord(t *testing.T) {
 func TestService_ApproveKYB(t *testing.T) {
 	repo := newFakeRepo()
 	newApprovedCounterparty(repo, "cp-1", models.CounterpartyKYBPending)
-	a1 := &models.CounterpartyAddress{ID: "addr-1", CounterpartyID: "cp-1", Address: testAddress()}
-	a2 := &models.CounterpartyAddress{ID: "addr-2", CounterpartyID: "cp-1", Address: testAddress()}
+	a1 := &models.CounterpartyAddress{ID: "addr-1", CounterpartyID: "cp-1", Address: testAddress(), Status: models.AddressStatusPending}
+	a2 := &models.CounterpartyAddress{ID: "addr-2", CounterpartyID: "cp-1", Address: testAddress(), Status: models.AddressStatusPending}
+	rejected := &models.CounterpartyAddress{ID: "addr-3", CounterpartyID: "cp-1", Address: testAddress(), Status: models.AddressStatusRejected, OnchainState: models.OnchainStateAbsent}
 	repo.addresses[a1.ID] = a1
 	repo.addresses[a2.ID] = a2
+	repo.addresses[rejected.ID] = rejected
 
 	screener := &fakeScreener{result: &pkgcompliance.Screening{Verdict: pkgcompliance.VerdictApproved, Raw: json.RawMessage(`{}`)}}
 	svc := NewService(Deps{Repo: repo, Screener: screener})
@@ -432,7 +500,39 @@ func TestService_ApproveKYB(t *testing.T) {
 	require.NoError(t, svc.ApproveKYB(context.Background(), "cp-1", "GADMIN..."))
 
 	assert.Equal(t, models.CounterpartyKYBApproved, repo.counterparties["cp-1"].KYBStatus)
-	assert.Len(t, screener.calls, 2, "every existing address on the counterparty is screened")
+	assert.Len(t, screener.calls, 2, "every address waiting for KYB is screened")
 	assert.Equal(t, models.AddressStatusApproved, a1.Status)
 	assert.Equal(t, models.AddressStatusApproved, a2.Status)
+	assert.Equal(t, models.AddressStatusRejected, rejected.Status, "an address a person already decided keeps its status")
+}
+
+func TestService_RecheckOnlyTightens(t *testing.T) {
+	tests := []struct {
+		name        string
+		current     models.CounterpartyAddressStatus
+		verdict     pkgcompliance.Verdict
+		wantStatus  models.CounterpartyAddressStatus
+		wantOnchain models.CounterpartyAddressOnchainState
+	}{
+		{"rejected stays rejected on a clean verdict", models.AddressStatusRejected, pkgcompliance.VerdictApproved, models.AddressStatusRejected, models.OnchainStateAbsent},
+		{"review stays review on a clean verdict", models.AddressStatusReview, pkgcompliance.VerdictApproved, models.AddressStatusReview, models.OnchainStateAbsent},
+		{"rejected is not softened to review", models.AddressStatusRejected, pkgcompliance.VerdictReview, models.AddressStatusRejected, models.OnchainStateAbsent},
+		{"approved is renewed", models.AddressStatusApproved, pkgcompliance.VerdictApproved, models.AddressStatusApproved, models.OnchainStateAbsent},
+		{"approved moves to review", models.AddressStatusApproved, pkgcompliance.VerdictReview, models.AddressStatusReview, models.OnchainStateAbsent},
+		{"approved moves to rejected", models.AddressStatusApproved, pkgcompliance.VerdictRejected, models.AddressStatusRejected, models.OnchainStateAbsent},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newFakeRepo()
+			newApprovedCounterparty(repo, "cp-1", models.CounterpartyKYBApproved)
+			addr := &models.CounterpartyAddress{ID: "addr-1", CounterpartyID: "cp-1", Address: testAddress(), Status: tt.current, OnchainState: models.OnchainStateAbsent}
+			repo.addresses[addr.ID] = addr
+			svc := NewService(Deps{Repo: repo, Screener: &fakeScreener{result: &pkgcompliance.Screening{Verdict: tt.verdict, Raw: json.RawMessage(`{}`)}}})
+
+			_, err := svc.Recheck(context.Background(), addr.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantStatus, addr.Status)
+			assert.Equal(t, tt.wantOnchain, addr.OnchainState, "a monitoring recheck never queues an allowlist write")
+		})
+	}
 }

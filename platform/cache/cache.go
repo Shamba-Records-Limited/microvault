@@ -3,9 +3,11 @@ package cache
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/redis/go-redis/extra/redisotel/v9"
 
 	"github.com/redis/go-redis/v9"
 
@@ -62,6 +64,10 @@ func createClient(cfg *config.RedisConfig) (*redis.Client, error) {
 	}
 
 	client := redis.NewClient(options)
+	// Command text stays out of spans: values include USSD session state.
+	if err := redisotel.InstrumentTracing(client, redisotel.WithDBStatement(false)); err != nil {
+		return nil, fmt.Errorf("failed to install redis tracing: %w", err)
+	}
 
 	// Verify connection
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
@@ -71,7 +77,7 @@ func createClient(cfg *config.RedisConfig) (*redis.Client, error) {
 		// Clean up resources on failure
 		defer func() {
 			if err := client.Close(); err != nil {
-				log.Printf("Failed to close Redis client: %v", err)
+				slog.ErrorContext(ctx, "Failed to close Redis client", slog.Any("error", err))
 			}
 		}()
 		return nil, fmt.Errorf("failed to ping Redis at %s: %w", cfg.Addr(), err)
@@ -81,7 +87,7 @@ func createClient(cfg *config.RedisConfig) (*redis.Client, error) {
 }
 
 // Ready checks if a specific Redis connection is alive
-func Ready(name string) bool {
+func Ready(ctx context.Context, name string) bool {
 	redisMutex.RLock()
 	client, exists := redisInstances[name]
 
@@ -91,7 +97,7 @@ func Ready(name string) bool {
 	}
 	redisMutex.RUnlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
 
 	err := client.Ping(ctx).Err()
@@ -128,7 +134,7 @@ func CloseConnection(name string) error {
 		return fmt.Errorf("redis client '%s' not found", name)
 	}
 
-	log.Printf("Closing redis connection: %s", name)
+	slog.Info("Closing redis connection", slog.String("name", name))
 	if err := client.Close(); err != nil {
 		return fmt.Errorf("failed to close redis client: %w", err)
 	}
@@ -144,7 +150,7 @@ func CloseAll() error {
 
 	var errors []error
 
-	log.Printf("Closing all redis connections")
+	slog.Info("Closing all redis connections")
 	for name, client := range redisInstances {
 		if err := client.Close(); err != nil {
 			errors = append(errors, fmt.Errorf("%s: %w", name, err))

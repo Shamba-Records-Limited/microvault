@@ -18,7 +18,8 @@ use soroban_sdk::{
     auth::{Context, ContractContext, CustomAccountInterface},
     contract, contractimpl, contracttype,
     crypto::Hash,
-    panic_with_error, symbol_short, Address, BytesN, Env, IntoVal, Symbol, Val, Vec,
+    panic_with_error, symbol_short, Address, BytesN, ContractExecutable, Env, IntoVal, Symbol, Val,
+    Vec,
 };
 use stellar_access::access_control::{
     ensure_role, get_role_member_count, grant_role_no_auth, set_admin, AccessControl,
@@ -41,8 +42,11 @@ const CANCELLER_ROLE: Symbol = symbol_short!("canceler");
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct OperationMeta {
+    /// Operation that must be `Done` first, or all zeros for none.
     pub predecessor: BytesN<32>,
+    /// Disambiguates otherwise identical operations.
     pub salt: BytesN<32>,
+    /// Executor authorizing the call; required while any executor role exists.
     pub executor: Option<Address>,
 }
 
@@ -75,6 +79,9 @@ impl CustomAccountInterface for TimelockController {
         context_meta: Vec<OperationMeta>,
         auth_contexts: Vec<Context>,
     ) -> Result<(), Self::Error> {
+        if auth_contexts.len() != context_meta.len() {
+            return Err(TimelockError::Unauthorized);
+        }
         for (context, meta) in auth_contexts.iter().zip(context_meta) {
             match context.clone() {
                 Context::Contract(ContractContext {
@@ -97,7 +104,9 @@ impl CustomAccountInterface for TimelockController {
                         )
                             .into_val(&e);
 
-                        let executor = meta.executor.expect("Executor must be present");
+                        let Some(executor) = meta.executor else {
+                            return Err(TimelockError::Unauthorized);
+                        };
                         ensure_role(&e, &EXECUTOR_ROLE, &executor);
                         executor.require_auth_for_args(args_for_auth);
                     }
@@ -194,6 +203,12 @@ impl TimelockController {
     ///
     /// If executors are configured, `executor` must be `Some` and hold the
     /// executor role. If no executors exist, anyone can call this function.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an executor is required but `executor` is `None` or lacks the
+    /// executor role, or if the operation is not `Ready` or its predecessor is
+    /// not `Done`.
     pub fn execute_op(
         e: &Env,
         target: Address,
@@ -248,7 +263,8 @@ impl TimelockController {
     /// the delay, then execute it (validated by `__check_auth`).
     #[only_admin]
     pub fn upgrade(e: &Env, new_wasm_hash: BytesN<32>) {
-        e.deployer().update_current_contract_wasm(new_wasm_hash);
+        e.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
     }
 
     /// Returns the minimum delay (in ledger sequence counts) for new operations.

@@ -3,15 +3,20 @@ package main
 import (
 	"context"
 	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
+
+	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
+	"github.com/Shamba-Records-Limited/microvault/pkg/telemetry"
 
 	_ "github.com/Shamba-Records-Limited/microvault/cmd/microvault/docs"
 
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/swagger"
+	swagger "github.com/gofiber/contrib/v3/swaggo"
+	"github.com/gofiber/fiber/v3"
 	_ "github.com/joho/godotenv/autoload"
 
 	routes "github.com/Shamba-Records-Limited/microvault/internal/core/pkg/routes"
@@ -20,16 +25,22 @@ import (
 	"github.com/Shamba-Records-Limited/microvault/pkg/config"
 	"github.com/Shamba-Records-Limited/microvault/pkg/controllers"
 	"github.com/Shamba-Records-Limited/microvault/pkg/health"
+	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
 	"github.com/Shamba-Records-Limited/microvault/pkg/middleware"
+	"github.com/Shamba-Records-Limited/microvault/pkg/mobile/mobilesasa"
 	"github.com/Shamba-Records-Limited/microvault/pkg/mobile/sms"
 	smsAfrica "github.com/Shamba-Records-Limited/microvault/pkg/mobile/sms/providers/africastalking"
+	smsMobileSasa "github.com/Shamba-Records-Limited/microvault/pkg/mobile/sms/providers/mobilesasa"
 	"github.com/Shamba-Records-Limited/microvault/pkg/mobile/ussd"
 	ussdadapters "github.com/Shamba-Records-Limited/microvault/pkg/mobile/ussd/adapters"
 	ussdAfrica "github.com/Shamba-Records-Limited/microvault/pkg/mobile/ussd/providers/africastalking"
+	ussdMobileSasa "github.com/Shamba-Records-Limited/microvault/pkg/mobile/ussd/providers/mobilesasa"
 	mvnotifications "github.com/Shamba-Records-Limited/microvault/pkg/notifications"
+	"github.com/Shamba-Records-Limited/microvault/pkg/pilot"
 	"github.com/Shamba-Records-Limited/microvault/pkg/pin"
 	"github.com/Shamba-Records-Limited/microvault/pkg/repository"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar"
+	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/sourcelock"
 	"github.com/Shamba-Records-Limited/microvault/pkg/user"
 	"github.com/Shamba-Records-Limited/microvault/pkg/validation"
 	"github.com/Shamba-Records-Limited/microvault/platform/cache"
@@ -47,6 +58,13 @@ import (
 // @host localhost:8080
 // @BasePath /
 func main() {
+	logger := logging.Setup()
+
+	shutdownTracing, err := telemetry.Setup(context.Background())
+	if err != nil {
+		log.Fatalf("Failed to set up tracing: %v", err)
+	}
+
 	// Load configuration on startup
 	cfg, err := config.New()
 	if err != nil {
@@ -60,14 +78,18 @@ func main() {
 		log.Fatalf("Airtel configuration is invalid: %v", err)
 	}
 
-	if err := cfg.Payments.Mpesa.Validate(cfg.Server.ServerEnvironment); err != nil {
+	if err := cfg.Payments.Mpesa.ValidateIfEnabled(cfg.Server.ServerEnvironment); err != nil {
 		log.Fatalf("M-Pesa config invalid: %v", err)
+	}
+
+	if err := cfg.Mobile.Validate(); err != nil {
+		log.Fatalf("Mobile config invalid: %v", err)
 	}
 
 	// ---- Initialize Validation Service ----
 	// Initialize validation service used universally across controllers
 	validationService := validation.NewValidatorService()
-	log.Println("Validation service initialized")
+	slog.Info("Validation service initialized")
 
 	// ---- Initialize Platform Services ----
 	// Load database
@@ -76,7 +98,7 @@ func main() {
 		log.Fatalf("Failed to connect to database: %v", err)
 	}
 
-	log.Println("Database connection successful")
+	slog.Info("Database connection successful")
 
 	// Load cache
 	redisClient, err := cache.GetConnection("core", &cfg.Redis)
@@ -84,7 +106,7 @@ func main() {
 		log.Fatalf("Failed to connect to redis: %v", err)
 	}
 
-	log.Println("Redis connection successful")
+	slog.Info("Redis connection successful")
 
 	// ---- Initialize Authentication Services ----
 	// Initialize challenge store with Redis
@@ -108,13 +130,13 @@ func main() {
 	// ---- Initialize Stellar Related Services ----
 	// Initialize stellar client
 	stellarClient := cfg.Stellar.NewRpcClient()
-	log.Println("Stellar RPC Client initialized.")
+	slog.Info("Stellar RPC Client initialized")
 
 	// Close stellar client
 	defer func() {
-		log.Println("Closing Stellar client...")
+		slog.Info("Closing Stellar client")
 		if err := stellarClient.Close(); err != nil {
-			log.Printf("Error closing Stellar client: %v", err)
+			slog.Error("Error closing Stellar client", slog.Any("error", err))
 		}
 	}()
 
@@ -127,19 +149,26 @@ func main() {
 		cfg.Stellar.ContractID,
 		cfg.Stellar.USDCIssuer,
 	)
-	log.Println("Stellar service initialized")
+	slog.Info("Stellar service initialized")
 
 	// ---- Initialize Repositories ----
 	db, err := database.GetConnection("core", &cfg.Postgres)
 	if err != nil {
 		log.Fatalf("Failed to get database connection for repositories: %v", err)
 	}
+	// Submissions from the treasury and admin accounts are serialised with
+	// every other process sharing this database.
+	if lockDB, err := db.DB(); err != nil {
+		log.Fatalf("Failed to get the database handle: %v", err)
+	} else {
+		sourcelock.Use(sourcelock.NewPostgres(lockDB))
+	}
 
 	repos, err := repository.NewRepositories(db)
 	if err != nil {
 		log.Fatalf("Failed to initialize repositories: %v", err)
 	}
-	log.Println("Repositories initialized successfully")
+	slog.Info("Repositories initialized successfully")
 
 	// A derivation index handed out twice derives one keypair for two users,
 	// and the second account already exists on-chain with its master key at
@@ -148,20 +177,20 @@ func main() {
 	// the rows still record. AccountIndexBase covers what the rows cannot: a
 	// database rebuilt from scratch while the on-chain accounts persisted.
 	if cfg.Stellar.AccountIndexBase <= 0 && cfg.Server.ServerEnvironment != "development" {
-		log.Fatalf("STELLAR_ACCOUNT_INDEX_BASE must be set outside development: " +
+		log.Fatalf("ACCOUNT_INDEX_BASE must be set outside development: " +
 			"without it a rebuilt database re-derives keypairs whose Stellar accounts already exist")
 	}
 	nextIndex, err := repos.Account.EnsureAccountIndexIntegrity(context.Background(), cfg.Stellar.AccountIndexBase)
 	if err != nil {
 		log.Fatalf("Failed to floor account index sequence: %v", err)
 	}
-	log.Printf("Account index sequence floored; next allocation is %d", nextIndex)
+	slog.Info("account index sequence floored", slog.Int64("next_index", nextIndex))
 
 	// ---- Initialize Core Services ----
 	// User and Account services
 	userService := user.NewService(repos.User)
 	accountService := account.NewService(repos.Account, repos.User)
-	log.Println("User and Account services initialized")
+	slog.Info("User and Account services initialized")
 
 	// ---- Initialize Mobile Providers ----
 	// Initialize USSD providers
@@ -191,31 +220,40 @@ func main() {
 			HighThreshold:      uint32(cfg.Stellar.MultiSigHighThreshold),
 		},
 		nil, // Logger — falls back to slog.Default()
-		nil, // AlertService — chain-status failures log-only for now
+		alerts.LogAlerter{Logger: logger},
 	)
 	if err != nil {
 		log.Fatalf("Failed to initialize USSD user service adapter: %v", err)
 	}
-	log.Println("USSD user service adapter initialized")
+	slog.Info("USSD user service adapter initialized")
 
 	// Initialize SMS providers
-	AfricasTalkingSMSProvider := smsAfrica.NewAfricasTalkingSMSAdapter(
+	smsService := sms.NewSMSService()
+	smsService.RegisterProvider(config.SMSProviderAfricasTalking, smsAfrica.NewAfricasTalkingSMSAdapter(
 		cfg.Mobile.AfricasTalking.Username,
 		cfg.Mobile.AfricasTalking.APIKey,
 		cfg.Mobile.AfricasTalking.BaseURL,
 		cfg.Mobile.AfricasTalking.HTTPTimeout,
-	)
-
-	// Register SMS providers
-	smsService := sms.NewSMSService()
-	smsService.RegisterProvider("africastalking", AfricasTalkingSMSProvider)
+	))
+	senderID := cfg.Mobile.AfricasTalking.ResolveSenderID()
+	if cfg.Mobile.SMSProvider == config.SMSProviderMobileSasa {
+		ms := cfg.Mobile.MobileSasa
+		smsService.RegisterProvider(config.SMSProviderMobileSasa, smsMobileSasa.New(
+			mobilesasa.NewClient(ms.BaseURL, ms.APIToken, ms.HTTPTimeout), ms.SenderID, ms.CallbackURL))
+		senderID = ms.SenderID
+	}
 
 	// ---- Initialize Notification Service ----
-	// Create notifier (NoOp if AT provider not configured)
+	smsLog, err := sms.NewLog(db)
+	if err != nil {
+		log.Fatalf("Failed to initialize SMS log: %v", err)
+	}
 	var notifier mvnotifications.Notifier
-	atProvider, providerErr := smsService.GetProvider("africastalking")
+	smsProvider, providerErr := smsService.GetProvider(cfg.Mobile.SMSProvider)
 	if providerErr == nil {
-		notifier = mvnotifications.NewSMSNotifier(atProvider, cfg.Mobile.AfricasTalking.ResolveSenderID())
+		notifier = mvnotifications.NewSMSNotifier(smsProvider, senderID,
+			mvnotifications.WithSendRecorder(smsLog, cfg.Mobile.SMSProvider))
+		slog.Info("SMS provider selected", slog.String("provider", cfg.Mobile.SMSProvider))
 	} else {
 		notifier = &mvnotifications.NoOpNotifier{}
 	}
@@ -229,19 +267,29 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize account notifier: %v", err)
 	}
-	log.Println("Notification service initialized")
+	slog.Info("Notification service initialized")
 
 	// ---- Initialize PIN Service ----
 	pinRepo := pin.NewSecurityQuestionRepository(db)
 	pinService := pin.NewService(repos.User, pinRepo, accountNotifier, cfg.Auth.PINLockoutDuration)
-	log.Println("PIN service initialized")
+	slog.Info("PIN service initialized")
 
 	// Initialize USSD handler with real services
 	// Note: loanService and disbursementService are nil - will be implemented later
 	repayPaybill := ""
-	if cfg.Payments.Mpesa.CollectionShortcode > 0 {
+	if cfg.Payments.Mpesa.Enabled() && cfg.Payments.Mpesa.CollectionShortcode > 0 {
 		repayPaybill = strconv.FormatUint(uint64(cfg.Payments.Mpesa.CollectionShortcode), 10)
 	}
+	var pilotGate pilot.Gate
+	if cfg.Mobile.PilotAccessGate {
+		store, err := pilot.NewStore(db)
+		if err != nil {
+			log.Fatalf("Failed to build pilot store: %v", err)
+		}
+		pilotGate = store
+		slog.Info("pilot access gate on")
+	}
+
 	handler := ussd.NewUSSDHandler(ussd.HandlerDeps{
 		SessionManager:  sessionMgr,
 		MenuRegistry:    menuRegistry,
@@ -250,34 +298,47 @@ func main() {
 		AccountNotifier: accountNotifier,
 		LoanNotifier:    loanNotifier,
 		RepayPaybill:    repayPaybill,
+		DialString:      cfg.Mobile.USSDDialString,
+		Alerts:          alerts.LogAlerter{Logger: logger},
+		PilotGate:       pilotGate,
 	})
 	ussdService := ussd.NewUSSDService(handler)
 
-	// Register USSD providers
-	AfricasTalkingUSSDProvider := ussdAfrica.NewAfricasTalkingUSSDAdapter(
+	// Register USSD providers; the callback URL's {provider} segment picks one.
+	ussdService.RegisterProvider("africastalking", ussdAfrica.NewAfricasTalkingUSSDAdapter(
 		cfg.Mobile.AfricasTalking.Username,
 		cfg.Mobile.AfricasTalking.APIKey,
-	)
-	ussdService.RegisterProvider("africastalking", AfricasTalkingUSSDProvider)
+	))
+	ussdService.RegisterProvider(ussdMobileSasa.ProviderName, ussdMobileSasa.New())
+
+	var mobileSasaVerifier *mobilesasa.Verifier
+	var ussdOpts []controllers.USSDOption
+	if secret := cfg.Mobile.MobileSasa.WebhookSecret; secret != "" {
+		mobileSasaVerifier = mobilesasa.NewVerifier(secret)
+		ussdOpts = append(ussdOpts, controllers.WithRequestVerifier(ussdMobileSasa.ProviderName, mobileSasaVerifier.Verify))
+	} else if cfg.Mobile.SMSProvider == config.SMSProviderMobileSasa {
+		slog.Warn("MOBILESASA_WEBHOOK_SECRET is unset; Mobile Sasa callbacks are checked by token only")
+	}
 
 	// Initialize USSD controller
-	ussdController := controllers.NewUSSDController(ussdService)
+	ussdController := controllers.NewUSSDController(ussdService, cfg.Mobile.USSDCallbackToken, ussdOpts...)
 
 	// ---- Initialize Application ----
 	// Create a new fiber app. The proxy header is read only from a trusted
 	// hop: without the trusted-proxy check, any client reaching the port could
 	// set X-Forwarded-For and choose the address the Daraja allowlist sees.
 	app := fiber.New(fiber.Config{
-		ProxyHeader:             fiber.HeaderXForwardedFor,
-		EnableTrustedProxyCheck: true,
-		TrustedProxies:          cfg.Server.TrustedProxyCIDRs,
+		ProxyHeader:          fiber.HeaderXForwardedFor,
+		TrustProxy:           true,
+		TrustProxyConfig:     fiber.TrustProxyConfig{Proxies: cfg.Server.TrustedProxyCIDRs},
+		DisableFlashMessages: true,
 	})
 
 	// Initialize health checker middleware
 	healthCheck := health.NewChecker(stellarClient, "core", "core")
 
 	// Initialize middleware & pass health checker middleware
-	middleware.FiberMiddleware(app, healthCheck)
+	middleware.FiberMiddleware(app, healthCheck, logger, nil)
 
 	// Define swagger routes
 	app.Get("/swagger/*", swagger.New(swagger.Config{
@@ -291,23 +352,27 @@ func main() {
 	}))
 
 	// Serve redoc.html at the root route
-	app.Get("/", func(c *fiber.Ctx) error {
+	app.Get("/", func(c fiber.Ctx) error {
 		return c.SendFile("./cmd/microvault/docs/redoc-static.html")
+	})
+	app.Get("/login", func(c fiber.Ctx) error {
+		return c.Redirect().Status(fiber.StatusSeeOther).To(cfg.Server.PortalBaseURL + "/login")
 	})
 
 	// Initialize webhook controller (event handler will be wired when disbursement service is ready)
 	webhookController := controllers.NewWebhookController(nil, cfg.Payments.YellowCard.PublicKey, cfg.Payments.YellowCard.SecretKey)
 
 	// Initialize SMS delivery report callback controller
-	smsCallbackHandler := sms.NewDeliveryReportHandler()
-	smsCallbackController := controllers.NewSMSCallbackController(smsCallbackHandler)
+	smsCallbackHandler := sms.NewDeliveryReportHandler(sms.WithLog(smsLog))
+	smsCallbackController := controllers.NewSMSCallbackController(smsCallbackHandler, cfg.Mobile.SMSCallbackToken,
+		controllers.WithReportParser(smsMobileSasa.ProviderName, smsMobileSasa.ReportParser(mobileSasaVerifier)))
 
 	// Daraja callbacks are registered only when the integration is configured.
 	// Unauthenticated by design — Daraja signs nothing; the unguessable slug
 	// and the source-IP allowlist are the controls, and a production deploy
 	// without an allowlist fails closed inside the controller.
 	var darajaController *controllers.DarajaCallbackController
-	if cfg.Payments.Mpesa.CallbackSlug != "" {
+	if cfg.Payments.Mpesa.Enabled() && cfg.Payments.Mpesa.CallbackSlug != "" {
 		resolveLoan := func(ctx context.Context, reference string) (string, error) {
 			return repos.Mpesa.GetLoanIDByReference(ctx, reference)
 		}
@@ -325,7 +390,7 @@ func main() {
 	// — the paperwork (a signed reciprocal agreement) precedes the code path
 	// being reachable at all.
 	var hakikishaController *controllers.DarajaHakikishaController
-	if cfg.Payments.Mpesa.HakikishaUsername != "" && cfg.Payments.Mpesa.HakikishaPassword != "" && cfg.Payments.Mpesa.HakikishaSigningKey != "" {
+	if cfg.Payments.Mpesa.Enabled() && cfg.Payments.Mpesa.HakikishaUsername != "" && cfg.Payments.Mpesa.HakikishaPassword != "" && cfg.Payments.Mpesa.HakikishaSigningKey != "" {
 		hakikishaController = controllers.NewDarajaHakikishaController(
 			repos.Mpesa, cfg.Payments.Mpesa, cfg.Server.ServerEnvironment)
 	}
@@ -347,35 +412,41 @@ func main() {
 
 	// Run the server in a separate goroutine
 	go func() {
-		log.Printf("Starting core server on %s", cfg.Server.CoreAddr())
-		if err := app.Listen(cfg.Server.CoreAddr()); err != nil {
-			log.Printf("Server Listen error: %v", err)
+		slog.Info("starting core server", slog.String("core_addr", cfg.Server.CoreAddr()))
+		if err := app.Listen(cfg.Server.CoreAddr(), fiber.ListenConfig{DisableStartupMessage: true}); err != nil {
+			slog.Error("Server Listen error", slog.Any("error", err))
 		}
 	}()
 
 	// Block main goroutine until a signal is received
 	sig := <-sigChan
-	log.Printf("Received signal %s. Shutting down gracefully...", sig)
+	slog.Info("received signal, shutting down", slog.String("signal", sig.String()))
 
 	// Tell Fiber to shut down
 	if err := app.Shutdown(); err != nil {
-		log.Printf("Fiber shutdown error: %v", err)
+		slog.Error("Fiber shutdown error", slog.Any("error", err))
 	}
-	log.Println("Fiber server shut down.")
+	slog.Info("Fiber server shut down")
 
 	// Close database connections
 	if err := database.CloseAll(); err != nil {
-		log.Printf("Database shutdown error: %v", err)
+		slog.Error("Database shutdown error", slog.Any("error", err))
 	} else {
-		log.Println("Database connections closed successfully.")
+		slog.Info("Database connections closed successfully")
 	}
 
 	// Close cache connections
 	if err := cache.CloseAll(); err != nil {
-		log.Printf("Cache shutdown error: %v", err)
+		slog.Error("Cache shutdown error", slog.Any("error", err))
 	} else {
-		log.Println("Cache connections closed successfully.")
+		slog.Info("Cache connections closed successfully")
 	}
 
-	log.Println("Core application shutdown complete.")
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelFlush()
+	if err := shutdownTracing(flushCtx); err != nil {
+		slog.Error("tracing shutdown error", slog.Any("error", err))
+	}
+
+	slog.Info("Core application shutdown complete")
 }

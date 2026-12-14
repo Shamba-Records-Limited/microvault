@@ -2,7 +2,8 @@ package soroban
 
 import (
 	"context"
-	"log"
+	"log/slog"
+	"time"
 
 	"github.com/samber/oops"
 	"github.com/stellar/go-stellar-sdk/keypair"
@@ -40,8 +41,7 @@ func (s *service) requireComplianceRole(fnName string) (*keypair.Full, error) {
 // AllowDepositor calls the vault's allow_depositor, signed by the
 // compliance role. See the vault contract's own doc comment: this is the
 // fast path (no timelock), matching the guardian's pause() precedent —
-// see elliptic-compliance-integration.md §17 Q4 on why revocation (and,
-// symmetrically, approval) cannot wait on a multi-day delay.
+// revocation (and, symmetrically, approval) cannot wait on a multi-day delay.
 func (s *service) AllowDepositor(ctx context.Context, address string) error {
 	const fnName = "allow_depositor"
 
@@ -62,7 +62,7 @@ func (s *service) AllowDepositor(ctx context.Context, address string) error {
 		return err
 	}
 
-	log.Printf("AllowDepositor: %s allowed (tx: %s)", address, txResp.TransactionHash)
+	s.logger.InfoContext(ctx, "AllowDepositor: allowed", slog.String("address", address), slog.String("tx_hash", txResp.TransactionHash))
 	return nil
 }
 
@@ -88,6 +88,64 @@ func (s *service) DisallowDepositor(ctx context.Context, address string) error {
 		return err
 	}
 
-	log.Printf("DisallowDepositor: %s disallowed (tx: %s)", address, txResp.TransactionHash)
+	s.logger.InfoContext(ctx, "DisallowDepositor: disallowed", slog.String("address", address), slog.String("tx_hash", txResp.TransactionHash))
+	return nil
+}
+
+// FreezeDepositor calls the vault's freeze_depositor, signed by the
+// compliance role: disallow and close the exit window immediately.
+func (s *service) FreezeDepositor(ctx context.Context, address string) error {
+	const fnName = "freeze_depositor"
+
+	roleKP, err := s.requireComplianceRole(fnName)
+	if err != nil {
+		return err
+	}
+	callerAddr, _ := addressToScVal(roleKP.Address())
+	depositorAddr, err := addressToScVal(address)
+	if err != nil {
+		return complianceErr(fnName).Code(pkgErrors.CodeInvalidAddress).
+			With(pkgErrors.AttrAddress, address).
+			Wrapf(err, "invalid depositor address")
+	}
+
+	txResp, err := s.invokeSigned(ctx, roleKP, fnName, []xdr.ScVal{callerAddr, depositorAddr}, complianceErr(fnName).With(pkgErrors.AttrAddress, address))
+	if err != nil {
+		return err
+	}
+
+	s.logger.InfoContext(ctx, "FreezeDepositor: frozen", slog.String("address", address), slog.String("tx_hash", txResp.TransactionHash))
+	return nil
+}
+
+// ExtendExitDeadline calls the vault's extend_exit_deadline, signed by the
+// compliance role. deadline must be later than the current one.
+func (s *service) ExtendExitDeadline(ctx context.Context, address string, deadline time.Time) error {
+	const fnName = "extend_exit_deadline"
+
+	roleKP, err := s.requireComplianceRole(fnName)
+	if err != nil {
+		return err
+	}
+	callerAddr, _ := addressToScVal(roleKP.Address())
+	depositorAddr, err := addressToScVal(address)
+	if err != nil {
+		return complianceErr(fnName).Code(pkgErrors.CodeInvalidAddress).
+			With(pkgErrors.AttrAddress, address).
+			Wrapf(err, "invalid depositor address")
+	}
+	if deadline.Unix() <= 0 {
+		return complianceErr(fnName).Code(pkgErrors.CodeInvalidDeadline).
+			With(pkgErrors.AttrAddress, address).
+			Errorf("exit deadline must be a positive unix time")
+	}
+
+	args := []xdr.ScVal{callerAddr, depositorAddr, u64ToScVal(uint64(deadline.Unix()))}
+	txResp, err := s.invokeSigned(ctx, roleKP, fnName, args, complianceErr(fnName).With(pkgErrors.AttrAddress, address).With("deadline", deadline))
+	if err != nil {
+		return err
+	}
+
+	s.logger.InfoContext(ctx, "ExtendExitDeadline: extended", slog.String("address", address), slog.Time("deadline", deadline), slog.String("tx_hash", txResp.TransactionHash))
 	return nil
 }

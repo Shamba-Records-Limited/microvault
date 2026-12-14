@@ -46,6 +46,9 @@ const (
 	// DomainOffRamp covers payout providers and the refund unwind path.
 	DomainOffRamp = "off-ramp"
 
+	// DomainOnRamp covers pay-in providers converting fiat to crypto.
+	DomainOnRamp = "on-ramp"
+
 	// DomainRepaymentCashIn covers the borrower repayment rail on the credit
 	// side — quote lock, deposit initiation, and settlement.
 	DomainRepaymentCashIn = "repayment-cash-in"
@@ -70,6 +73,10 @@ const (
 	// separate from DomainStellarVault so an on-call engineer can filter
 	// compliance failures without matching on message text.
 	DomainCompliance = "compliance"
+
+	// DomainAttestation covers loan records and the providers that attest
+	// their hashes.
+	DomainAttestation = "attestation"
 )
 
 // Codes are machine-readable failure identifiers, passed to oops.Code. They are
@@ -80,6 +87,9 @@ const (
 	// a boot-time failure, never a runtime one.
 	CodeMissingDependency = "missing_dependency"
 
+	// CodeInvalidConfig is a setting outside the range a constructor accepts.
+	CodeInvalidConfig = "invalid_config"
+
 	// CodeInvalidAmount is a money value that is non-positive or outside the
 	// range a provider accepts.
 	CodeInvalidAmount = "invalid_amount"
@@ -87,6 +97,16 @@ const (
 	// CodeInvalidAddress is a string that is not a usable Stellar account or
 	// contract address.
 	CodeInvalidAddress = "invalid_address"
+
+	// CodeInvalidDeadline is a deadline that cannot be sent on-chain, such as
+	// a time before the unix epoch.
+	CodeInvalidDeadline = "invalid_deadline"
+
+	// CodeInvalidMemo is a Stellar memo that cannot be sent as its declared type.
+	CodeInvalidMemo = "invalid_memo"
+
+	// CodeInvalidRecord is a loan record missing what makes it checkable later.
+	CodeInvalidRecord = "invalid_record"
 
 	// CodeBelowAnchorMinimum is an amount under a provider's floor — for
 	// MoneyGram deposits, 15 USDC. Distinct from CodeInvalidAmount because the
@@ -119,9 +139,14 @@ const (
 
 	// CodeStateWriteFailed is a database write inside a state transition.
 	CodeStateWriteFailed = "state_write_failed"
+	// CodeLockFailed is an advisory lock that could not be taken or checked.
+	CodeLockFailed = "lock_failed"
 
 	// CodeLoanLoadFailed is a loan row that could not be read.
 	CodeLoanLoadFailed = "loan_load_failed"
+
+	// CodeAccountLoadFailed is an account row that could not be read.
+	CodeAccountLoadFailed = "account_load_failed"
 
 	// CodeNotFound is a record that does not exist, as distinct from one that
 	// could not be read.
@@ -137,6 +162,22 @@ const (
 	// CodeAccountLocked is a PIN lockout. User-facing, so it carries a Public
 	// message.
 	CodeAccountLocked = "account_locked"
+
+	// CodePilotAccessDenied is a borrower without an active pilot_users row
+	// while the pilot access gate is on.
+	CodePilotAccessDenied = "pilot_access_denied"
+
+	// CodePayoutRailDisabled is a loan asking for a payout rail that is
+	// switched off for new loans.
+	CodePayoutRailDisabled = "payout_rail_disabled"
+
+	// CodeLendingPaused is a loan refused because lender redemptions are
+	// queued in the vault, which refuses new borrows until the queue drains.
+	CodeLendingPaused = "lending_paused"
+
+	// CodeLoanOutstanding is a loan request from a borrower who already has a
+	// loan in progress, owed, or defaulted.
+	CodeLoanOutstanding = "loan_outstanding"
 
 	// CodeHTTPError is a non-2xx from a provider; CodeTransportFailed is a
 	// request that never completed.
@@ -213,6 +254,10 @@ const (
 	CodeMissingAccountIndex = "missing_account_index"
 	CodeMissingBorrowerAddr = "missing_borrower_address"
 	CodeMissingPhoneNumber  = "missing_phone_number"
+	CodeInvalidPhoneNumber  = "invalid_phone_number"
+	CodeMissingPayerKYC     = "missing_payer_kyc"
+	CodeMissingPayerEmail   = "missing_payer_email"
+	CodeMissingPayerIP      = "missing_payer_ip"
 
 	// CodeNilTransaction is a polled anchor transaction that came back nil.
 	CodeNilTransaction = "nil_transaction"
@@ -259,6 +304,7 @@ const (
 // `loan_id` and `loanID` cannot be searched as one field.
 const (
 	AttrLoanID           = "loan_id"
+	AttrLoanReference    = "loan_reference"
 	AttrUserID           = "user_id"
 	AttrAccountIndex     = "account_index"
 	AttrBorrower         = "borrower"

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/config"
 	"github.com/Shamba-Records-Limited/microvault/pkg/loanref"
@@ -138,7 +138,7 @@ func postJSON(t *testing.T, app *fiber.App, path, body string) *http.Response {
 	t.Helper()
 	req := httptest.NewRequestWithContext(context.Background(), fiber.MethodPost, path, strings.NewReader(body))
 	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
-	resp, err := app.Test(req, -1)
+	resp, err := app.Test(req, fiber.TestConfig{Timeout: 0})
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
@@ -354,8 +354,8 @@ func TestC2BConfirmationRecorded(t *testing.T) {
 	if tx.TransID != "RKTQDM7W6J" || tx.Source != models.MpesaSourceC2BConfirmation {
 		t.Fatalf("tx = %+v", tx)
 	}
-	if tx.AmountKes != 10 {
-		t.Fatalf("AmountKes = %d, want 10", tx.AmountKes)
+	if tx.AmountKes != 1000 {
+		t.Fatalf("AmountKes = %d, want 1000", tx.AmountKes)
 	}
 	if tx.PayerName == nil || *tx.PayerName != "John" {
 		t.Fatalf("PayerName = %v, want John", tx.PayerName)
