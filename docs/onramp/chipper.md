@@ -23,8 +23,12 @@ same list decides which networks Chipper pays out to, so listing a network
 hands both directions to Chipper. Take method codes from Chipper's capabilities
 for the country; `ke_mpesa` is the only Kenyan code proven so far.
 
-The USSD menu does not change: the borrower still picks a network, and config
-decides who collects. The paybill line stays on Daraja, and disappears when
+The borrower still picks a network, and config decides who collects. Chipper
+adds its fee to what the borrower pays, so a network Chipper collects reads
+`M-PESA prompt: KES 1015.00 incl. fee` in the repay menu, estimated from the
+`collections` rule in `CHIPPER_FEE_SCHEDULE` for its method code. Boot fails
+when a collected network has no such rule. Operator rails show no fee line:
+they carry only the network's own transaction charge. The paybill line stays on Daraja, and disappears when
 Daraja is not configured; Chipper can be a deployment's only M-Pesa path.
 
 ## The flow
@@ -35,8 +39,8 @@ Daraja is not configured; Chipper can be a deployment's only M-Pesa path.
    the treasury with the payoff as `to.amount` (rounded up to six decimals) and
    the borrower's child-account memo as `to.tag`. Chipper prompts the borrower
    and adds its fee to what they pay, so the treasury receives the full payoff.
-   The USSD confirmation shows that charge (the order's `instructions.amount`),
-   so the screen and the M-Pesa prompt agree.
+   The USSD confirmation shows that charge (the order's `instructions.amount`)
+   marked as including the fee, so the screen and the M-Pesa prompt agree.
    The `externalReference` is `rp-<loan reference>-<unix time>-<8 random hex>`,
    unique per attempt so a retry within the same second is never replayed as
    the earlier order, and is written to the loan before the order is created, so an

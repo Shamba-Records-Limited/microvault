@@ -105,7 +105,15 @@ func TestValidateRepaymentRails(t *testing.T) {
 	if err := noNetwork.ValidateRepaymentRails(); err == nil {
 		t.Error("chipper rail listing no repayment network must be refused")
 	}
-	ok := PaymentsConfig{RepaymentRail: RepaymentRailChipper, Chipper: ChipperConfig{APIKey: "sk_test_x", MethodCodes: mpesa}}
+	noFee := PaymentsConfig{RepaymentRail: RepaymentRailChipper, Chipper: ChipperConfig{APIKey: "sk_test_x", MethodCodes: mpesa}}
+	if err := noFee.ValidateRepaymentRails(); err == nil {
+		t.Error("chipper rail without a collections fee must be refused, or the fee goes undisclosed")
+	}
+	fees, err := chipper.ParseFeeSchedule(`{"payouts":{"ke_mpesa":{"pct":"1.5"}},"collections":{"ke_mpesa":{"pct":"1.5"}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := PaymentsConfig{RepaymentRail: RepaymentRailChipper, Chipper: ChipperConfig{APIKey: "sk_test_x", MethodCodes: mpesa, FeeSchedule: fees}}
 	if err := ok.ValidateRepaymentRails(); err != nil {
 		t.Errorf("configured chipper rail refused: %v", err)
 	}

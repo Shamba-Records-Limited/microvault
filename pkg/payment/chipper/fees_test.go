@@ -43,3 +43,18 @@ func TestParseFeeSchedule(t *testing.T) {
 		assert.Error(t, err, bad)
 	}
 }
+
+func TestParseFeeSchedule_Collections(t *testing.T) {
+	s, err := ParseFeeSchedule(`{"payouts":{"ke_mpesa":{"pct":"1.5"}},"collections":{"KE_MPESA":{"pct":"1.5"}}}`)
+	require.NoError(t, err)
+	rule, ok := s.CollectionRule("ke_mpesa")
+	require.True(t, ok)
+	fee, err := rule.Fee(decimal.MustParse("1000"))
+	require.NoError(t, err)
+	assert.Equal(t, "15", fee.Trim(0).String())
+	_, ok = s.CollectionRule("ke_airtel")
+	assert.False(t, ok)
+
+	_, err = ParseFeeSchedule(`{"payouts":{"ke_mpesa":{"pct":"1"}},"collections":{"ke_mpesa":{"pct":"-1"}}}`)
+	assert.Error(t, err, "collection rules are validated like payout rules")
+}

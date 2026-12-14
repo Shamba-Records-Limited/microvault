@@ -88,6 +88,7 @@ type USSDHandler struct {
 	mpesaPromptOn   bool
 	carrierPrompter CarrierRepaymentPrompter
 	airtelPromptOn  bool
+	promptFee       PromptFeeEstimate
 	accountNotifier contracts.AccountNotifier
 	loanNotifier    contracts.LoanNotifier
 
@@ -268,7 +269,15 @@ type RepaymentPrompter interface {
 type PromptedRepayment struct {
 	AmountMinor int64
 	Currency    string
+	// FeeMinor is the collector's fee included in AmountMinor; zero when it
+	// adds none.
+	FeeMinor int64
 }
+
+// PromptFeeEstimate estimates the fee a collector adds to a prompt on rail
+// ("mpesa", "airtel") for amountMinor of currency. ok is false when the rail
+// adds no fee of its own.
+type PromptFeeEstimate func(rail string, amountMinor int64, currency string) (feeMinor int64, ok bool)
 
 // CarrierRepaymentPrompter is the capability of pushing a prompt on a named
 // rail. The borrower chooses their network from the repay menu rather than

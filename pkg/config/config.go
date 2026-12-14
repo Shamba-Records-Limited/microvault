@@ -2188,6 +2188,14 @@ func parseRepaymentRail(raw string) (string, error) {
 	}
 }
 
+func (p PaymentsConfig) hasCollectionFee(code string) bool {
+	if p.Chipper.FeeSchedule == nil {
+		return false
+	}
+	_, ok := p.Chipper.FeeSchedule.CollectionRule(code)
+	return ok
+}
+
 // ChipperCollects reports whether Chipper collects repayments from momo,
 // a network such as "MPESA".
 func (p PaymentsConfig) ChipperCollects(momo string) bool {
@@ -2204,6 +2212,14 @@ func (p PaymentsConfig) ValidateRepaymentRails() error {
 	}
 	if !slices.ContainsFunc(RepaymentNetworks, p.ChipperCollects) {
 		return fmt.Errorf("REPAYMENT_RAIL=chipper needs CHIPPER_METHOD_CODES to list one of %s", strings.Join(RepaymentNetworks, ", "))
+	}
+	for _, momo := range RepaymentNetworks {
+		if !p.ChipperCollects(momo) {
+			continue
+		}
+		if !p.hasCollectionFee(p.Chipper.MethodCodes[momo]) {
+			return fmt.Errorf("REPAYMENT_RAIL=chipper needs a collections fee for %s in CHIPPER_FEE_SCHEDULE", p.Chipper.MethodCodes[momo])
+		}
 	}
 	return nil
 }

@@ -145,6 +145,10 @@ type HandlerDeps struct {
 	// satisfies RepaymentPrompter.
 	MpesaPrompter bool
 
+	// PromptFee estimates the fee a prompt rail's collector adds, shown in the
+	// repay menu before the borrower picks it. Nil shows no fee.
+	PromptFee PromptFeeEstimate
+
 	// AirtelPrompter enables the Airtel Money prompt rail when the loan
 	// service satisfies CarrierRepaymentPrompter. Separate from
 	// MpesaPrompter because the rails are enabled by separate integrations
@@ -194,6 +198,7 @@ func NewUSSDHandler(deps HandlerDeps) *USSDHandler {
 		repayPaybill:    deps.RepayPaybill,
 		mpesaPromptOn:   deps.MpesaPrompter,
 		airtelPromptOn:  deps.AirtelPrompter,
+		promptFee:       deps.PromptFee,
 		dialString:      strings.TrimSpace(deps.DialString),
 		alerts:          deps.Alerts,
 
@@ -1565,6 +1570,8 @@ func (h *USSDHandler) handleRepayLoan(ctx context.Context, session *Session, _ s
 	// Carried across the turn so the confirmation screen quotes the same
 	// figure the borrower just saw, without re-running the FX cascade.
 	session.Data["repay_display_amount"] = chosen.DisplayAmount
+	session.Data["repay_local_cents"] = chosen.LocalCents
+	session.Data["repay_local_currency"] = chosen.LocalCurrency
 	session.Data["repay_mpesa_status"] = chosen.RepaymentStatus
 	session.Data["repay_provider"] = chosen.RepaymentProvider
 	session.CurrentMenu = "repay_rail"
@@ -1581,6 +1588,8 @@ type repayLoanChoice struct {
 	Reference         string
 	PayoffStroops     int64
 	DisplayAmount     string
+	LocalCents        int64
+	LocalCurrency     string
 	RepaymentStatus   string
 	RepaymentProvider string
 }
@@ -1631,6 +1640,8 @@ func (h *USSDHandler) newestRepayableLoan(ctx context.Context, session *Session)
 			if quote, err := h.loanService.GetRepaymentQuote(ctx, choice.ID); err == nil {
 				choice.PayoffStroops = quote.AmountUSDCStroops
 				choice.DisplayAmount = formatOwed(quote)
+				choice.LocalCents = quote.AmountLocalCents
+				choice.LocalCurrency = quote.LocalCurrency
 			} else {
 				slog.ErrorContext(ctx, "repayment quote failed", slog.String("loan_id", choice.ID), slog.Any("error", err))
 			}
@@ -1790,9 +1801,30 @@ func (h *USSDHandler) showRepayMobileMenu(session *Session, chosen repayLoanChoi
 		return h.formatResponse(session.Language, "END", "repay_no_rail"), nil
 	}
 	for i, rail := range rails {
-		fmt.Fprintf(&body, "\n%d. %s", i+1, GetLocalizedMessage(session.Language, rail.label))
+		label := GetLocalizedMessage(session.Language, rail.label)
+		if total, ok := h.promptTotalWithFee(session, rail.key); ok {
+			label = Format(session.Language, "repay_rail_with_fee", label, total)
+		}
+		fmt.Fprintf(&body, "\n%d. %s", i+1, label)
 	}
 	return h.conNavText(session, body.String()), nil
+}
+
+// promptTotalWithFee is what a prompt on rail is estimated to ask for when its
+// collector adds a fee: the payoff in whole units, as prompts collect, plus
+// that fee.
+func (h *USSDHandler) promptTotalWithFee(session *Session, rail string) (string, bool) {
+	cents := int64FromSession(session, "repay_local_cents")
+	currency := stringFromSession(session, "repay_local_currency")
+	if h.promptFee == nil || cents <= 0 || currency == "" {
+		return "", false
+	}
+	whole := (cents + 99) / 100 * 100
+	fee, ok := h.promptFee(rail, whole, currency)
+	if !ok || fee <= 0 {
+		return "", false
+	}
+	return minorAmount(currency, whole+fee), true
 }
 
 // handleRepayRail acts on the borrower's choice of repayment rail. The number
@@ -1876,8 +1908,7 @@ func (h *USSDHandler) startMpesaRepayment(ctx context.Context, session *Session,
 	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
 		return "", sessionSaveErr(session, err)
 	}
-	return h.formatResponse(session.Language, "END",
-		Format(session.Language, "repay_mpesa_sent", promptedAmount(prompted, chosen.DisplayAmount))), nil
+	return h.formatResponse(session.Language, "END", promptedMessage(session.Language, "repay_mpesa_sent", prompted, chosen.DisplayAmount)), nil
 }
 
 // startAirtelRepayment pushes an Airtel USSD payment request for the payoff.
@@ -1901,8 +1932,7 @@ func (h *USSDHandler) startAirtelRepayment(ctx context.Context, session *Session
 	if err := h.sessionManager.SaveSession(ctx, session); err != nil {
 		return "", sessionSaveErr(session, err)
 	}
-	return h.formatResponse(session.Language, "END",
-		Format(session.Language, "repay_airtel_sent", promptedAmount(prompted, chosen.DisplayAmount))), nil
+	return h.formatResponse(session.Language, "END", promptedMessage(session.Language, "repay_airtel_sent", prompted, chosen.DisplayAmount)), nil
 }
 
 // startCashRepayment locks the payoff and opens a MoneyGram cash deposit.
@@ -1989,7 +2019,20 @@ func promptedAmount(p PromptedRepayment, quoted string) string {
 	if p.AmountMinor <= 0 || p.Currency == "" {
 		return quoted
 	}
-	return fmt.Sprintf("%s %.2f", p.Currency, float64(p.AmountMinor)/100.0)
+	return minorAmount(p.Currency, p.AmountMinor)
+}
+
+// promptedMessage is the prompt-sent screen, noting the collector's fee when
+// the prompt carries one.
+func promptedMessage(language, key string, p PromptedRepayment, quoted string) string {
+	if p.FeeMinor > 0 && p.Currency != "" && p.AmountMinor > p.FeeMinor {
+		return Format(language, key+"_fee", minorAmount(p.Currency, p.AmountMinor))
+	}
+	return Format(language, key, promptedAmount(p, quoted))
+}
+
+func minorAmount(currency string, minor int64) string {
+	return fmt.Sprintf("%s %.2f", currency, float64(minor)/100.0)
 }
 
 // formatOwed renders what the borrower owes, in their own currency.

@@ -502,6 +502,21 @@ func (l *InMemoryLocalizer) LoadStandardTranslations() {
 			"sw": "Pata maelezo ya PayBill",
 			"fr": "Obtenir les details PayBill",
 		},
+		"repay_rail_with_fee": {
+			"en": "%s: %s incl. fee",
+			"sw": "%s: %s pamoja na ada",
+			"fr": "%s: %s frais inclus",
+		},
+		"repay_mpesa_sent_fee": {
+			"en": "An M-Pesa request for %s incl. fee was sent to your phone. Enter your PIN to pay.",
+			"sw": "Ombi la M-Pesa la %s pamoja na ada limetumwa kwa simu yako. Weka PIN yako kulipa.",
+			"fr": "Une demande M-Pesa de %s frais inclus a ete envoyee a votre telephone. Entrez votre PIN pour payer.",
+		},
+		"repay_airtel_sent_fee": {
+			"en": "An Airtel Money request for %s incl. fee was sent to your phone. Enter your PIN to pay.",
+			"sw": "Ombi la Airtel Money la %s pamoja na ada limetumwa kwa simu yako. Weka PIN yako kulipa.",
+			"fr": "Une demande Airtel Money de %s frais inclus a ete envoyee a votre telephone. Entrez votre PIN pour payer.",
+		},
 		"repay_mpesa_sent": {
 			"en": "An M-Pesa request for %s was sent to your phone. Enter your PIN to pay.",
 			"sw": "Ombi la M-Pesa la %s limetumwa kwa simu yako. Weka PIN yako kulipa.",

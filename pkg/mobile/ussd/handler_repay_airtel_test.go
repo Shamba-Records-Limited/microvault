@@ -166,6 +166,7 @@ func TestRepayRailStrings_AreGSM7(t *testing.T) {
 	keys := []string{
 		"repay_rail_mpesa", "repay_rail_airtel", "repay_mobile_paybill",
 		"repay_mpesa_sent", "repay_airtel_sent", "repay_mpesa_inflight",
+		"repay_rail_with_fee", "repay_mpesa_sent_fee", "repay_airtel_sent_fee",
 	}
 	for _, lang := range []string{"en", "sw", "fr"} {
 		for _, k := range keys {

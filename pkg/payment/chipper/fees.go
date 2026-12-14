@@ -19,11 +19,14 @@ type FeeRule struct {
 }
 
 // FeeSchedule estimates Chipper's fees, which are set per organization and
-// published nowhere but the dashboard. It prices routing only; recorded fees
-// always come from the payout.
+// published nowhere but the dashboard. It prices routing and what borrowers
+// are told before paying; recorded fees always come from Chipper.
 type FeeSchedule struct {
 	Deposit FeeRule            `json:"deposit"`
 	Payouts map[string]FeeRule `json:"payouts"`
+	// Collections are the fees Chipper adds to a mobile money collection,
+	// in the collected currency, keyed by method code.
+	Collections map[string]FeeRule `json:"collections,omitempty"`
 }
 
 // ParseFeeSchedule decodes and validates a schedule such as
@@ -40,20 +43,36 @@ func ParseFeeSchedule(raw string) (*FeeSchedule, error) {
 	if err := s.Deposit.validate(); err != nil {
 		return nil, errb.Code(pkgErrors.CodeInvalidConfig).With("rule", "deposit").Wrapf(err, "invalid fee rule")
 	}
-	normalized := make(map[string]FeeRule, len(s.Payouts))
-	for code, rule := range s.Payouts {
+	var err error
+	if s.Payouts, err = normalizeRules(s.Payouts); err != nil {
+		return nil, err
+	}
+	if s.Collections, err = normalizeRules(s.Collections); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+func normalizeRules(rules map[string]FeeRule) (map[string]FeeRule, error) {
+	normalized := make(map[string]FeeRule, len(rules))
+	for code, rule := range rules {
 		if err := rule.validate(); err != nil {
-			return nil, errb.Code(pkgErrors.CodeInvalidConfig).With("rule", code).Wrapf(err, "invalid fee rule")
+			return nil, chipperErr("parse_fee_schedule").Code(pkgErrors.CodeInvalidConfig).With("rule", code).Wrapf(err, "invalid fee rule")
 		}
 		normalized[strings.ToLower(code)] = rule
 	}
-	s.Payouts = normalized
-	return &s, nil
+	return normalized, nil
 }
 
 // PayoutRule returns the rule for a payout method.
 func (s FeeSchedule) PayoutRule(code string) (FeeRule, bool) {
 	rule, ok := s.Payouts[strings.ToLower(code)]
+	return rule, ok
+}
+
+// CollectionRule returns the rule for a collection method.
+func (s FeeSchedule) CollectionRule(code string) (FeeRule, bool) {
+	rule, ok := s.Collections[strings.ToLower(code)]
 	return rule, ok
 }
 
