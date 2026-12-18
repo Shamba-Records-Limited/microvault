@@ -6,7 +6,7 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/jackc/pgconn"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
