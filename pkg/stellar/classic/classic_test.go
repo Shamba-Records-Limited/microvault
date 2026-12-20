@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keystest"
 	stellartesting "github.com/Shamba-Records-Limited/microvault/pkg/stellar/testing"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/types"
 )
@@ -29,7 +30,7 @@ func newTestService(mockClient *stellartesting.MockRPCClient) Service {
 	return NewServiceWithClient(
 		mockClient,
 		stellartesting.TestNetworkPassphrase,
-		keys.TreasurySecret,
+		keystest.Signer(keys.TreasurySecret),
 		testUSDCIssuer,
 	)
 }

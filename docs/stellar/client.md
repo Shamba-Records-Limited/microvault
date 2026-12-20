@@ -119,7 +119,7 @@ funding path. It exists for flows that deliberately move USDC through a child.
 
 ### Tracking creation: `accounts.chain_status`
 
-Children are derived from the treasury seed by index, and creation is
+Each child gets a random creation key that is thrown away once the treasury is its only signer, and creation is
 dispatched asynchronously at registration, so the database tracks what the
 network has actually confirmed:
 
@@ -129,7 +129,7 @@ network has actually confirmed:
 | `confirmed` | Observed on the network. The only status a loan is funded against. |
 | `failed` | Creation retries were exhausted. Lending is blocked until it heals. |
 | `unknown` | The row predates the column. |
-| `conflict` | The derived address already existed on-chain but was never ours to confirm: a reused derivation index. Never healed or lent against; re-issue the account at a fresh index. |
+| `conflict` | The address already existed on-chain but was never ours to confirm (rows from the old derived-address scheme). Never healed or lent against; re-issue the account. |
 
 `EnsureOnChainAccount` (in `pkg/mobile/ussd/adapters`) runs before a loan is
 funded and fails closed on `conflict`. When the address already exists it

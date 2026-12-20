@@ -11,12 +11,12 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys"
 	"github.com/Shamba-Records-Limited/microvault/pkg/telemetry"
 
 	"github.com/samber/oops"
 
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
-	"github.com/stellar/go-stellar-sdk/keypair"
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 	"github.com/stellar/go-stellar-sdk/protocols/stellarcore"
 	"github.com/stellar/go-stellar-sdk/strkey"
@@ -87,19 +87,11 @@ type Service interface {
 	RepayForVault(ctx context.Context, req types.RepayForRequest) (*types.RepayResponse, error)
 	BumpYield(ctx context.Context, req types.BumpYieldRequest) (*types.BumpYieldResponse, error)
 	AccrueInterest(ctx context.Context) error
-	// ProcessQueue is permissionless on-chain; it signs with the admin key.
+	// ProcessQueue is permissionless on-chain; it signs with the treasury key.
 	ProcessQueue(ctx context.Context, maxEntries uint32) (*types.ProcessQueueResponse, error)
 
-	// Admin Operations
-	PauseVault(ctx context.Context) error
-	UnpauseVault(ctx context.Context) error
-	SetMaxDeposit(ctx context.Context, limit int64) error
-	SetMaxWithdraw(ctx context.Context, limit int64) error
-	SetLockPeriod(ctx context.Context, periodSeconds uint64) error
-
 	// Compliance Operations — see compliance.go. These sign with the
-	// compliance role key, not the admin key, which keeps the freeze key
-	// away from the configuration key. A
+	// compliance role key, not the treasury key. A
 	// Service constructed without WithComplianceRole errors clearly on
 	// these rather than falling back to another key.
 	AllowDepositor(ctx context.Context, address string) error
@@ -112,63 +104,50 @@ type Service interface {
 	// construction sites at the time this was added) never has to pass an
 	// unused key through the constructor.
 	//
-	// Not safe to call concurrently with any other use of this Service —
-	// it mutates the underlying struct in place with no locking, matching
-	// every other field here (adminPrivateKey, treasuryPrivateKey) being
-	// set once at construction and never touched again. Call it exactly
-	// once, immediately after construction, before starting any goroutine
-	// or handler that might use the Service.
-	WithComplianceRole(privateKey string) Service
+	// Not safe to call concurrently with any other use of this Service: it
+	// sets a field in place with no locking. Call it once, immediately after
+	// construction, before any goroutine or handler uses the Service.
+	WithComplianceRole(signer keys.Signer) Service
 }
 
 type service struct {
-	rpcClient                RPCClient
-	networkPassphrase        string
-	treasuryPrivateKey       string
-	adminPrivateKey          string
-	complianceRolePrivateKey string
-	contractID               string
-	logger                   *slog.Logger
+	rpcClient         RPCClient
+	networkPassphrase string
+	treasury          keys.Signer
+	compliance        keys.Signer
+	contractID        string
+	logger            *slog.Logger
 }
 
-func (s *service) WithComplianceRole(privateKey string) Service {
-	s.complianceRolePrivateKey = privateKey
+func (s *service) WithComplianceRole(signer keys.Signer) Service {
+	s.compliance = signer
 	return s
 }
 
-// NewService creates a new Soroban service
+// NewService creates a new Soroban service that signs treasury calls with
+// treasury.
 func NewService(
 	rpcClient *rpcclient.Client,
 	networkPassphrase string,
-	treasuryPrivateKey string,
-	adminPrivateKey string,
+	treasury keys.Signer,
 	contractID string,
 ) Service {
-	return &service{
-		rpcClient:          rpcClient,
-		networkPassphrase:  networkPassphrase,
-		treasuryPrivateKey: treasuryPrivateKey,
-		adminPrivateKey:    adminPrivateKey,
-		contractID:         contractID,
-		logger:             slog.Default().With(slog.String("service", "soroban")),
-	}
+	return NewServiceWithClient(rpcClient, networkPassphrase, treasury, contractID)
 }
 
-// NewServiceWithClient creates a new Soroban service with a custom RPC client
+// NewServiceWithClient creates a new Soroban service with a custom RPC client.
 func NewServiceWithClient(
 	rpcClient RPCClient,
 	networkPassphrase string,
-	treasuryPrivateKey string,
-	adminPrivateKey string,
+	treasury keys.Signer,
 	contractID string,
 ) Service {
 	return &service{
-		rpcClient:          rpcClient,
-		networkPassphrase:  networkPassphrase,
-		treasuryPrivateKey: treasuryPrivateKey,
-		adminPrivateKey:    adminPrivateKey,
-		contractID:         contractID,
-		logger:             slog.Default().With(slog.String("service", "soroban")),
+		rpcClient:         rpcClient,
+		networkPassphrase: networkPassphrase,
+		treasury:          treasury,
+		contractID:        contractID,
+		logger:            slog.Default().With(slog.String("service", "soroban")),
 	}
 }
 
@@ -309,18 +288,18 @@ const maxBadSeqAttempts = 3
 // sequence number to the result.
 func (s *service) submitContractTransaction(
 	ctx context.Context,
-	signerKP *keypair.Full,
+	signer keys.Signer,
 	op *txnbuild.InvokeHostFunction,
 	simResp *protocol.SimulateTransactionResponse,
 	onSigned signedHook,
 ) (protocol.GetTransactionResponse, error) {
 	var resp protocol.GetTransactionResponse
-	err := sourcelock.Hold(ctx, signerKP.Address(), func(ctx context.Context) error {
+	err := sourcelock.Hold(ctx, signer.Address(), func(ctx context.Context) error {
 		for attempt := 1; ; attempt++ {
-			r, badSeq, err := s.submitOnce(ctx, signerKP, op, simResp, onSigned)
+			r, badSeq, err := s.submitOnce(ctx, signer, op, simResp, onSigned)
 			if badSeq && attempt < maxBadSeqAttempts {
 				s.logger.WarnContext(ctx, "contract transaction rejected for its sequence number; resubmitting",
-					slog.String(pkgErrors.AttrAddress, signerKP.Address()), slog.Int("attempt", attempt))
+					slog.String(pkgErrors.AttrAddress, signer.Address()), slog.Int("attempt", attempt))
 				continue
 			}
 			resp = r
@@ -334,15 +313,15 @@ func (s *service) submitContractTransaction(
 // badSeq reports a txBadSeq rejection, which a fresh load can clear.
 func (s *service) submitOnce(
 	ctx context.Context,
-	signerKP *keypair.Full,
+	signer keys.Signer,
 	op *txnbuild.InvokeHostFunction,
 	simResp *protocol.SimulateTransactionResponse,
 	onSigned signedHook,
 ) (_ protocol.GetTransactionResponse, badSeq bool, _ error) {
 	empty := protocol.GetTransactionResponse{}
-	errb := coreErr("submit").With(pkgErrors.AttrAddress, signerKP.Address())
+	errb := coreErr("submit").With(pkgErrors.AttrAddress, signer.Address())
 
-	sourceAccount, err := s.rpcClient.LoadAccount(ctx, signerKP.Address())
+	sourceAccount, err := s.rpcClient.LoadAccount(ctx, signer.Address())
 	if err != nil {
 		return empty, false, errb.Code(pkgErrors.CodeTransportFailed).
 			Wrapf(err, "could not load the source account")
@@ -368,7 +347,7 @@ func (s *service) submitOnce(
 	}
 
 	// Sign transaction
-	tx, err = tx.Sign(s.networkPassphrase, signerKP)
+	tx, err = keys.SignTx(ctx, tx, s.networkPassphrase, signer)
 	if err != nil {
 		return empty, false, errb.Code(pkgErrors.CodeBuildFailed).
 			Wrapf(err, "could not sign the contract transaction")
@@ -441,19 +420,19 @@ var invocationDuration, _ = telemetry.Meter().Float64Histogram("microvault.sorob
 // context without each call site restating it.
 func (s *service) invokeSigned(
 	ctx context.Context,
-	signerKP *keypair.Full,
+	signer keys.Signer,
 	fnName string,
 	args []xdr.ScVal,
 	errb oops.OopsErrorBuilder,
 ) (*protocol.GetTransactionResponse, error) {
-	return s.invokeSignedHooked(ctx, signerKP, fnName, args, errb, nil)
+	return s.invokeSignedHooked(ctx, signer, fnName, args, errb, nil)
 }
 
 // invokeSignedHooked is invokeSigned with a hook run between signing and
 // submission.
 func (s *service) invokeSignedHooked(
 	ctx context.Context,
-	signerKP *keypair.Full,
+	signer keys.Signer,
 	fnName string,
 	args []xdr.ScVal,
 	errb oops.OopsErrorBuilder,
@@ -463,7 +442,7 @@ func (s *service) invokeSignedHooked(
 		trace.WithAttributes(attribute.String(pkgErrors.AttrContractFunction, fnName)))
 	defer span.End()
 	start := time.Now()
-	resp, err := s.invokeSignedTx(ctx, signerKP, fnName, args, errb, onSigned)
+	resp, err := s.invokeSignedTx(ctx, signer, fnName, args, errb, onSigned)
 	invocationDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(
 		attribute.String(pkgErrors.AttrContractFunction, fnName), attribute.String("outcome", telemetry.Outcome(err))))
 	if resp != nil {
@@ -479,7 +458,7 @@ type signedHook func(ctx context.Context, txHash string, validUntil time.Time) e
 // invokeSignedTx is invokeSigned without the span.
 func (s *service) invokeSignedTx(
 	ctx context.Context,
-	signerKP *keypair.Full,
+	signer keys.Signer,
 	fnName string,
 	args []xdr.ScVal,
 	errb oops.OopsErrorBuilder,
@@ -490,7 +469,7 @@ func (s *service) invokeSignedTx(
 		return nil, errb.Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not build contract invocation")
 	}
 
-	simResp, err := s.simulateContractCall(ctx, signerKP.Address(), op)
+	simResp, err := s.simulateContractCall(ctx, signer.Address(), op)
 	if err != nil {
 		return nil, errb.Code(pkgErrors.CodeSimulationFailed).Wrapf(err, "contract simulation could not be performed")
 	}
@@ -507,7 +486,7 @@ func (s *service) invokeSignedTx(
 			Wrapf(types.ErrSimulationFailed, "contract simulation rejected the call")
 	}
 
-	txResp, err := s.submitContractTransaction(ctx, signerKP, op, simResp, onSigned)
+	txResp, err := s.submitContractTransaction(ctx, signer, op, simResp, onSigned)
 	if err != nil {
 		return nil, errb.Code(pkgErrors.CodeSubmitFailed).Wrapf(err, "could not submit contract transaction")
 	}

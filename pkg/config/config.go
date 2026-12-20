@@ -37,6 +37,78 @@ type Config struct {
 	Shortener   ShortenerConfig
 	Compliance  ComplianceConfig
 	Attestation AttestationConfig
+	Keys        KeysConfig
+}
+
+// Key sources, from KEY_SOURCE.
+const (
+	// KeySourceEnv reads Stellar secret seeds from the environment. Not
+	// allowed on the public network.
+	KeySourceEnv = "env"
+	// KeySourceOpenBao signs with keys held in OpenBao Transit.
+	KeySourceOpenBao = "openbao"
+)
+
+// seedVariables are the environment variables that hold Stellar secret seeds.
+// None may be set when keys come from OpenBao.
+var seedVariables = []string{
+	"TREASURY_SECRET_KEY",
+	"SERVER_SECRET_KEY",
+	"COMPLIANCE_ROLE_SECRET_KEY",
+	"NIRIUM_RECORD_SECRET_KEY",
+	"MONEYGRAM_AUTH_SECRET",
+	"MONEYGRAM_FUNDS_SECRET",
+}
+
+// KeysConfig says where the platform's Stellar keys come from.
+type KeysConfig struct {
+	// Source is KeySourceEnv or KeySourceOpenBao, from KEY_SOURCE; default env.
+	Source  string
+	OpenBao OpenBaoConfig
+}
+
+// OpenBaoConfig is how to reach OpenBao when Source is KeySourceOpenBao.
+type OpenBaoConfig struct {
+	// Address is OpenBao's base URL, from OPENBAO_ADDR.
+	Address string
+	// RoleID and SecretID are this process's AppRole credentials, from
+	// OPENBAO_ROLE_ID and OPENBAO_SECRET_ID.
+	RoleID   string
+	SecretID string
+	// CACertFile is the CA for OpenBao's certificate, from OPENBAO_CA_CERT.
+	CACertFile string
+	// Mount is the Transit mount, from OPENBAO_TRANSIT_MOUNT; default transit.
+	Mount string
+}
+
+func loadKeysConfig() (KeysConfig, error) {
+	cfg := KeysConfig{
+		Source: strings.ToLower(strings.TrimSpace(os.Getenv("KEY_SOURCE"))),
+		OpenBao: OpenBaoConfig{
+			Address:    strings.TrimSpace(os.Getenv("OPENBAO_ADDR")),
+			RoleID:     strings.TrimSpace(os.Getenv("OPENBAO_ROLE_ID")),
+			SecretID:   strings.TrimSpace(os.Getenv("OPENBAO_SECRET_ID")),
+			CACertFile: strings.TrimSpace(os.Getenv("OPENBAO_CA_CERT")),
+			Mount:      strings.TrimSpace(os.Getenv("OPENBAO_TRANSIT_MOUNT")),
+		},
+	}
+	switch cfg.Source {
+	case "", KeySourceEnv:
+		cfg.Source = KeySourceEnv
+	case KeySourceOpenBao:
+		var set []string
+		for _, k := range seedVariables {
+			if os.Getenv(k) != "" {
+				set = append(set, k)
+			}
+		}
+		if len(set) > 0 {
+			return KeysConfig{}, fmt.Errorf("KEY_SOURCE=openbao: remove secret seeds from the environment: %s", strings.Join(set, ", "))
+		}
+	default:
+		return KeysConfig{}, fmt.Errorf("KEY_SOURCE must be %q or %q", KeySourceEnv, KeySourceOpenBao)
+	}
+	return cfg, nil
 }
 
 // AttestationConfig selects the provider that attests loan record hashes
@@ -168,9 +240,9 @@ func (c *ServerConfig) CreditAddr() string {
 // StellarConfig holds all stellar-related configuration.
 type StellarConfig struct {
 	RpcURL string
-	// AdminPublicKey is derived from AdminSecretKey at load, not read from the environment.
+	// AdminPublicKey is the portal's root operator, from ADMIN_PUBLIC_KEY. Its
+	// key is held by staff; the server never signs with it.
 	AdminPublicKey          string
-	AdminSecretKey          string
 	TreasurySecretKey       string
 	ServerSecretKey         string
 	NetworkPassphrase       string
@@ -370,7 +442,7 @@ type ComplianceConfig struct {
 	ScreeningValidity time.Duration
 
 	// ComplianceRoleSecretKey signs allow_depositor/disallow_depositor —
-	// deliberately a distinct key from AdminSecretKey/TreasurySecretKey, which
+	// deliberately a distinct key from the admin and treasury keys, which
 	// keeps the freeze key away from the configuration key. Held by the credit backend's on-chain writer
 	// worker only, never by cmd/admin — see pkg/services/compliance's
 	// OnchainWriter doc comment.
@@ -945,7 +1017,15 @@ func New() (*Config, error) {
 	ussdDialString := os.Getenv("USSD_DIAL_STRING")
 
 	treasurySecretKey := os.Getenv("TREASURY_SECRET_KEY")
-	adminSecretKey := os.Getenv("ADMIN_SECRET_KEY")
+	adminPublicKey := strings.TrimSpace(os.Getenv("ADMIN_PUBLIC_KEY"))
+	if os.Getenv("ADMIN_SECRET_KEY") != "" {
+		return nil, fmt.Errorf("ADMIN_SECRET_KEY is retired: set ADMIN_PUBLIC_KEY to its address and remove the seed")
+	}
+
+	keysCfg, err := loadKeysConfig()
+	if err != nil {
+		return nil, err
+	}
 	serverSecretKey := os.Getenv("SERVER_SECRET_KEY")
 	jwtSecret := os.Getenv("JWT_SECRET")
 	usdcIssuer := os.Getenv("USDC_ISSUER")
@@ -1023,13 +1103,16 @@ func New() (*Config, error) {
 		"YELLOW_CARD_SECRET_KEY":    ycSecretKey,
 		"YELLOW_CARD_BUSINESS_ID":   ycBusinessID,
 		"YELLOW_CARD_BUSINESS_NAME": ycBusinessName,
-		"TREASURY_SECRET_KEY":       treasurySecretKey,
-		"ADMIN_SECRET_KEY":          adminSecretKey,
-		"SERVER_SECRET_KEY":         serverSecretKey,
+		"ADMIN_PUBLIC_KEY":          adminPublicKey,
 		"JWT_SECRET":                jwtSecret,
 		"USDC_ISSUER":               usdcIssuer,
 		"CONTRACT_ID":               contractID,
 		"USSD_DIAL_STRING":          ussdDialString,
+	}
+
+	if keysCfg.Source == KeySourceEnv {
+		required["TREASURY_SECRET_KEY"] = treasurySecretKey
+		required["SERVER_SECRET_KEY"] = serverSecretKey
 	}
 
 	// Loop and check for empty values
@@ -1177,7 +1260,7 @@ func New() (*Config, error) {
 		if !strkey.IsValidEd25519PublicKey(reserveAddress) {
 			return nil, fmt.Errorf("RESERVE_ADDRESS must be a G... account address")
 		}
-		if reserveAddress == treasuryPublicFromSecret(treasurySecretKey) {
+		if reserveAddress == addressFromSeed(treasurySecretKey) {
 			return nil, fmt.Errorf("RESERVE_ADDRESS must differ from the treasury account")
 		}
 	}
@@ -1197,13 +1280,8 @@ func New() (*Config, error) {
 		}
 	}
 
-	var adminPublicKey string
-	if adminSecretKey != "" {
-		kp, err := keypair.ParseFull(adminSecretKey)
-		if err != nil {
-			return nil, fmt.Errorf("invalid admin secret key: %w", err)
-		}
-		adminPublicKey = kp.Address()
+	if !strkey.IsValidEd25519PublicKey(adminPublicKey) {
+		return nil, fmt.Errorf("ADMIN_PUBLIC_KEY must be a G... account address")
 	}
 
 	if serverSecretKey != "" {
@@ -1213,8 +1291,8 @@ func New() (*Config, error) {
 		}
 	}
 
-	if serverSecretKey != "" && serverSecretKey == adminSecretKey {
-		return nil, fmt.Errorf("SERVER_SECRET_KEY must differ from ADMIN_SECRET_KEY")
+	if serverSecretKey != "" && addressFromSeed(serverSecretKey) == adminPublicKey {
+		return nil, fmt.Errorf("SERVER_SECRET_KEY must not be the admin key")
 	}
 
 	if contractID != "" {
@@ -1236,8 +1314,8 @@ func New() (*Config, error) {
 		if _, err := keypair.ParseFull(complianceRoleSecretKey); err != nil {
 			return nil, fmt.Errorf("invalid compliance role secret key: %w", err)
 		}
-		if complianceRoleSecretKey == adminSecretKey || complianceRoleSecretKey == treasurySecretKey {
-			return nil, fmt.Errorf("COMPLIANCE_ROLE_SECRET_KEY must differ from ADMIN_SECRET_KEY and TREASURY_SECRET_KEY")
+		if addressFromSeed(complianceRoleSecretKey) == adminPublicKey || complianceRoleSecretKey == treasurySecretKey {
+			return nil, fmt.Errorf("COMPLIANCE_ROLE_SECRET_KEY must differ from the admin and treasury keys")
 		}
 	}
 	onchainWriterInterval, err := envSeconds("COMPLIANCE_ONCHAIN_WRITER_INTERVAL")
@@ -1324,7 +1402,6 @@ func New() (*Config, error) {
 			RpcURL:                  stellarRpcURL,
 			TreasurySecretKey:       treasurySecretKey,
 			AdminPublicKey:          adminPublicKey,
-			AdminSecretKey:          adminSecretKey,
 			ServerSecretKey:         serverSecretKey,
 			NetworkPassphrase:       networkPassphrase,
 			EnableMultiSig:          enableMultiSig,
@@ -1520,6 +1597,7 @@ func New() (*Config, error) {
 			NiriumAuditURL:        os.Getenv("NIRIUM_AUDIT_URL"),
 			NiriumRecordSecretKey: os.Getenv("NIRIUM_RECORD_SECRET_KEY"),
 		},
+		Keys: keysCfg,
 	}, nil
 }
 
@@ -1645,50 +1723,10 @@ func (c *MoneyGramConfig) Validate() error {
 	if c.USDCIssuer == "" {
 		missing = append(missing, "MONEYGRAM_USDC_ISSUER or USDC_ISSUER")
 	}
-	if c.AuthSecret == "" {
-		missing = append(missing, "MONEYGRAM_AUTH_SECRET or TREASURY_SECRET_KEY")
-	}
-	if c.FundsSecret == "" {
-		missing = append(missing, "MONEYGRAM_FUNDS_SECRET or TREASURY_SECRET_KEY")
-	}
 	if len(missing) > 0 {
 		return fmt.Errorf("moneygram config missing required values: %s", strings.Join(missing, ", "))
 	}
-	if _, err := keypair.ParseFull(c.AuthSecret); err != nil {
-		return fmt.Errorf("moneygram MONEYGRAM_AUTH_SECRET is not a valid Stellar secret: %w", err)
-	}
-	if _, err := keypair.ParseFull(c.FundsSecret); err != nil {
-		return fmt.Errorf("moneygram MONEYGRAM_FUNDS_SECRET is not a valid Stellar secret: %w", err)
-	}
 	return nil
-}
-
-// AuthAddress returns the public G... address of the SEP-10 auth wallet.
-func (c *MoneyGramConfig) AuthAddress() (string, error) {
-	kp, err := keypair.ParseFull(c.AuthSecret)
-	if err != nil {
-		return "", err
-	}
-	return kp.Address(), nil
-}
-
-// FundsAddress returns the public G... address of the funds wallet — the
-// SEP-24 account and USDC send source.
-func (c *MoneyGramConfig) FundsAddress() (string, error) {
-	kp, err := keypair.ParseFull(c.FundsSecret)
-	if err != nil {
-		return "", err
-	}
-	return kp.Address(), nil
-}
-
-// TreasuryAddress derives the treasury's public address from its secret key.
-func (c *StellarConfig) TreasuryAddress() (string, error) {
-	kp, err := keypair.ParseFull(c.TreasurySecretKey)
-	if err != nil {
-		return "", err
-	}
-	return kp.Address(), nil
 }
 
 // HasRESTCredentials reports whether the REST API credentials are populated.
@@ -2157,9 +2195,9 @@ func firstNonZeroInt(v, fallback int) int {
 	return v
 }
 
-// treasuryPublicFromSecret returns the account address of a secret seed, or
+// addressFromSeed returns the account address of a secret seed, or
 // "" if it does not parse.
-func treasuryPublicFromSecret(secret string) string {
+func addressFromSeed(secret string) string {
 	kp, err := keypair.ParseFull(secret)
 	if err != nil {
 		return ""

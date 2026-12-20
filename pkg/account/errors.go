@@ -14,9 +14,8 @@ var (
 
 	// On-chain ensure outcomes, so callers can classify a failure without
 	// reading error codes through a wrap chain.
-	ErrDerivationConflict     = errors.New("account address was derived from a reused index")
-	ErrDerivedAddressMismatch = errors.New("derived address does not match the stored one")
-	ErrChainCheckUnavailable  = errors.New("on-chain account state could not be checked")
+	ErrDerivationConflict    = errors.New("account address was derived from a reused index")
+	ErrChainCheckUnavailable = errors.New("on-chain account state could not be checked")
 
 	// Business logic errors
 	ErrCannotModifyDeletedAccount = errors.New("cannot modify deleted account")

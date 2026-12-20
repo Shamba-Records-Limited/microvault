@@ -47,6 +47,10 @@ func (f *acctRepo) Delete(context.Context, string) error                        
 
 func (f *acctRepo) RecordChainCheck(context.Context, string, int, time.Time) error { return nil }
 
+func (f *acctRepo) ReplaceUncreatedAddress(context.Context, string, string) error {
+	return nil
+}
+
 func (f *acctRepo) ReissueConflict(context.Context, string, func(int) (string, error)) (*models.Account, error) {
 	return nil, repository.ErrAccountNotConflict
 }

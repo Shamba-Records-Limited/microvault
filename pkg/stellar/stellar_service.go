@@ -6,6 +6,7 @@ import (
 
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/classic"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/soroban"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/types"
@@ -223,27 +224,6 @@ func (s *service) ProcessQueue(ctx context.Context, maxEntries uint32) (*Process
 	return s.sorobanService.ProcessQueue(ctx, maxEntries)
 }
 
-// Soroban admin method delegation
-func (s *service) PauseVault(ctx context.Context) error {
-	return s.sorobanService.PauseVault(ctx)
-}
-
-func (s *service) UnpauseVault(ctx context.Context) error {
-	return s.sorobanService.UnpauseVault(ctx)
-}
-
-func (s *service) SetMaxDeposit(ctx context.Context, limit int64) error {
-	return s.sorobanService.SetMaxDeposit(ctx, limit)
-}
-
-func (s *service) SetMaxWithdraw(ctx context.Context, limit int64) error {
-	return s.sorobanService.SetMaxWithdraw(ctx, limit)
-}
-
-func (s *service) SetLockPeriod(ctx context.Context, periodSeconds uint64) error {
-	return s.sorobanService.SetLockPeriod(ctx, periodSeconds)
-}
-
 // Soroban compliance method delegation
 func (s *service) AllowDepositor(ctx context.Context, address string) error {
 	return s.sorobanService.AllowDepositor(ctx, address)
@@ -265,32 +245,21 @@ func (s *service) ExtendExitDeadline(ctx context.Context, address string, deadli
 // stellar.Service — the embedded interface's method keeps its original
 // signature. Callers that only need compliance calls should generally hold
 // a soroban.Service directly rather than going through this facade.
-func (s *service) WithComplianceRole(privateKey string) soroban.Service {
-	return s.sorobanService.WithComplianceRole(privateKey)
+func (s *service) WithComplianceRole(signer keys.Signer) soroban.Service {
+	return s.sorobanService.WithComplianceRole(signer)
 }
 
-// NewService creates a new Stellar service with both classic and Soroban support
+// NewService creates a new Stellar service with both classic and Soroban
+// support, signing as treasury.
 func NewService(
 	rpcClient *rpcclient.Client,
 	networkPassphrase string,
-	treasuryPrivateKey string,
-	adminPrivateKey string,
+	treasury keys.Signer,
 	contractID string,
 	usdcIssuer string,
 ) Service {
 	return &service{
-		classicService: classic.NewService(
-			rpcClient,
-			networkPassphrase,
-			treasuryPrivateKey,
-			usdcIssuer,
-		),
-		sorobanService: soroban.NewService(
-			rpcClient,
-			networkPassphrase,
-			treasuryPrivateKey,
-			adminPrivateKey,
-			contractID,
-		),
+		classicService: classic.NewService(rpcClient, networkPassphrase, treasury, usdcIssuer),
+		sorobanService: soroban.NewService(rpcClient, networkPassphrase, treasury, contractID),
 	}
 }

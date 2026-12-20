@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keyring"
 	"github.com/Shamba-Records-Limited/microvault/pkg/telemetry"
 
 	_ "github.com/Shamba-Records-Limited/microvault/cmd/microvault/docs"
@@ -86,6 +87,16 @@ func main() {
 		log.Fatalf("Mobile config invalid: %v", err)
 	}
 
+	keyCtx, keyCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	kr, err := keyring.Load(keyCtx, cfg, keyring.Request{
+		keyring.Treasury: keyring.Sign,
+		keyring.Server:   keyring.Sign,
+	})
+	keyCancel()
+	if err != nil {
+		log.Fatalf("Failed to load signing keys: %v", err)
+	}
+
 	// ---- Initialize Validation Service ----
 	// Initialize validation service used universally across controllers
 	validationService := validation.NewValidatorService()
@@ -116,7 +127,7 @@ func main() {
 	}
 
 	// Initialize challenge service
-	challengeService, err := auth.NewChallengeService(&cfg.Auth, &cfg.Stellar, challengeStore)
+	challengeService, err := auth.NewChallengeService(&cfg.Auth, &cfg.Stellar, challengeStore, kr.Get(keyring.Server))
 	if err != nil {
 		log.Fatalf("Failed to initialize challenge service: %v", err)
 	}
@@ -144,8 +155,7 @@ func main() {
 	stellarService := stellar.NewService(
 		stellarClient,
 		cfg.Stellar.NetworkPassphrase,
-		cfg.Stellar.TreasurySecretKey,
-		cfg.Stellar.AdminSecretKey,
+		kr.Get(keyring.Treasury),
 		cfg.Stellar.ContractID,
 		cfg.Stellar.USDCIssuer,
 	)
@@ -212,12 +222,12 @@ func main() {
 		stellarService,
 		db,
 		ussdadapters.WalletConfig{
-			TreasuryPrivateKey: cfg.Stellar.TreasurySecretKey,
-			USDCIssuer:         cfg.Stellar.USDCIssuer,
-			EnableMultiSig:     cfg.Stellar.EnableMultiSig,
-			LowThreshold:       uint32(cfg.Stellar.MultiSigLowThreshold),
-			MediumThreshold:    uint32(cfg.Stellar.MultiSigMediumThreshold),
-			HighThreshold:      uint32(cfg.Stellar.MultiSigHighThreshold),
+			TreasuryPublicKey: kr.Address(keyring.Treasury),
+			USDCIssuer:        cfg.Stellar.USDCIssuer,
+			EnableMultiSig:    cfg.Stellar.EnableMultiSig,
+			LowThreshold:      uint32(cfg.Stellar.MultiSigLowThreshold),
+			MediumThreshold:   uint32(cfg.Stellar.MultiSigMediumThreshold),
+			HighThreshold:     uint32(cfg.Stellar.MultiSigHighThreshold),
 		},
 		nil, // Logger — falls back to slog.Default()
 		alerts.LogAlerter{Logger: logger},

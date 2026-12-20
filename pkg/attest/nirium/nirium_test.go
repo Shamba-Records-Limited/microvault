@@ -17,6 +17,7 @@ import (
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/attest"
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keystest"
 )
 
 const testTag = "microvault-loan-acceptance-v1"
@@ -74,7 +75,7 @@ func okReply(w http.ResponseWriter, req logRequest) {
 
 func newAttester(t *testing.T, url string, kp *keypair.Full) *Attester {
 	t.Helper()
-	p, err := New(Config{BaseURL: url, SecretKey: kp.Seed()})
+	p, err := New(Config{BaseURL: url, Signer: keystest.Signer(kp.Seed())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,19 +210,18 @@ func TestAttestTimeout(t *testing.T) {
 }
 
 func TestNewConfig(t *testing.T) {
-	seed := newKey(t).Seed()
+	seed := keystest.Signer(newKey(t).Seed())
 	cases := []struct {
 		name string
 		cfg  Config
 		ok   bool
 	}{
-		{"testnet default node", Config{SecretKey: seed}, true},
-		{"mainnet without opt-in", Config{SecretKey: seed, Mainnet: true, BaseURL: "https://node.example"}, false},
-		{"mainnet without url", Config{SecretKey: seed, Mainnet: true, AllowMainnet: true}, false},
-		{"mainnet with both", Config{SecretKey: seed, Mainnet: true, AllowMainnet: true, BaseURL: "https://node.example"}, true},
-		{"public key instead of seed", Config{SecretKey: newKey(t).Address()}, false},
+		{"testnet default node", Config{Signer: seed}, true},
+		{"mainnet without opt-in", Config{Signer: seed, Mainnet: true, BaseURL: "https://node.example"}, false},
+		{"mainnet without url", Config{Signer: seed, Mainnet: true, AllowMainnet: true}, false},
+		{"mainnet with both", Config{Signer: seed, Mainnet: true, AllowMainnet: true, BaseURL: "https://node.example"}, true},
 		{"empty key", Config{}, false},
-		{"plain http", Config{SecretKey: seed, BaseURL: "http://node.example"}, false},
+		{"plain http", Config{Signer: seed, BaseURL: "http://node.example"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

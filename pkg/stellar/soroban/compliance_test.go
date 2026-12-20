@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keystest"
 	stellartesting "github.com/Shamba-Records-Limited/microvault/pkg/stellar/testing"
 )
 
@@ -17,10 +18,9 @@ func newTestServiceWithComplianceRole(mockClient *stellartesting.MockRPCClient) 
 	return NewServiceWithClient(
 		mockClient,
 		stellartesting.TestNetworkPassphrase,
-		keys.TreasurySecret,
-		keys.AdminSecret,
+		keystest.Signer(keys.TreasurySecret),
 		keys.ContractID,
-	).WithComplianceRole(keys.UserSecret)
+	).WithComplianceRole(keystest.Signer(keys.UserSecret))
 }
 
 func TestAllowDepositor(t *testing.T) {

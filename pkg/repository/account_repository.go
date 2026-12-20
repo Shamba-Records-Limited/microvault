@@ -23,6 +23,7 @@ var (
 	ErrFailedToUpdateAccount     = errors.New("failed to update account")
 	ErrAccountChainConflict      = errors.New("account chain status is conflict")
 	ErrAccountNotConflict        = errors.New("account chain status is not conflict")
+	ErrAccountOnChain            = errors.New("account is confirmed on-chain")
 	ErrFailedToDeleteAccount     = errors.New("failed to delete account")
 	ErrFailedToRestoreAccount    = errors.New("failed to restore account")
 )
@@ -63,6 +64,10 @@ type AccountRepository interface {
 	// row to pending with no attempts. Only a conflict row is moved; anything
 	// else returns ErrAccountNotConflict. The old index stays spent.
 	ReissueConflict(ctx context.Context, id string, derive func(index int) (string, error)) (*models.Account, error)
+	// ReplaceUncreatedAddress moves the account at oldAddress to newAddress
+	// and marks it pending, keeping its index. Refused with ErrAccountOnChain
+	// for a confirmed row and ErrAccountChainConflict for a conflict row.
+	ReplaceUncreatedAddress(ctx context.Context, oldAddress, newAddress string) error
 	Restore(ctx context.Context, id string) error
 
 	// Delete operations
@@ -410,6 +415,39 @@ func (r *accountRepository) ReissueConflict(ctx context.Context, id string, deri
 		return nil, err
 	}
 	return &out, nil
+}
+
+// ReplaceUncreatedAddress implements AccountRepository.
+func (r *accountRepository) ReplaceUncreatedAddress(ctx context.Context, oldAddress, newAddress string) error {
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var acct models.Account
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("public_key = ? AND deleted_at IS NULL", oldAddress).
+			Take(&acct).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAccountNotFound
+			}
+			return err
+		}
+		switch acct.ChainStatus {
+		case models.ChainStatusConfirmed:
+			return ErrAccountOnChain
+		case models.ChainStatusConflict:
+			return ErrAccountChainConflict
+		}
+		return tx.Model(&models.Account{}).
+			Where("id = ?", acct.ID).
+			Updates(map[string]interface{}{
+				"public_key":   newAddress,
+				"chain_status": models.ChainStatusPending,
+				"updated_at":   time.Now(),
+			}).Error
+	})
+	if err != nil && !errors.Is(err, ErrAccountNotFound) && !errors.Is(err, ErrAccountOnChain) && !errors.Is(err, ErrAccountChainConflict) {
+		slog.ErrorContext(ctx, "ReplaceUncreatedAddress: database error", slog.Any("error", err))
+		return ErrFailedToUpdateAccount
+	}
+	return err
 }
 
 // UpdateChainStatus sets only the on-chain lifecycle state. Kept separate from

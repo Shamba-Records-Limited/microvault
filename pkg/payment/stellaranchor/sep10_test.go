@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keystest"
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/txnbuild"
 	"github.com/stretchr/testify/assert"
@@ -125,7 +126,7 @@ func TestAuthClient_RoundTrip(t *testing.T) {
 		ServerSigningKey:  srv.serverKP.Address(),
 		NetworkPassphrase: testNetworkPassphrase,
 		HomeDomain:        homeDomain,
-		TreasurySecret:    clientKP.Seed(),
+		Signer:            keystest.Signer(clientKP.Seed()),
 	}, srv.server.Client(), nil)
 	require.NoError(t, err)
 
@@ -153,7 +154,7 @@ func TestAuthClient_RejectsWrongServerKey(t *testing.T) {
 		ServerSigningKey:  wrongKP.Address(),
 		NetworkPassphrase: testNetworkPassphrase,
 		HomeDomain:        homeDomain,
-		TreasurySecret:    clientKP.Seed(),
+		Signer:            keystest.Signer(clientKP.Seed()),
 	}, srv.server.Client(), nil)
 	require.NoError(t, err)
 
@@ -171,8 +172,6 @@ func TestAuthClient_RejectsBadConfig(t *testing.T) {
 		{WebAuthEndpoint: "u", ServerSigningKey: "k"},
 		{WebAuthEndpoint: "u", ServerSigningKey: "k", NetworkPassphrase: "n"},
 		{WebAuthEndpoint: "u", ServerSigningKey: "k", NetworkPassphrase: "n", HomeDomain: "h"},
-		// Bad treasury secret format
-		{WebAuthEndpoint: "u", ServerSigningKey: "k", NetworkPassphrase: "n", HomeDomain: "h", TreasurySecret: "not-a-stellar-secret"},
 	}
 	for i, cfg := range tests {
 		_, err := NewAuthClient(cfg, nil, nil)
@@ -185,7 +184,7 @@ func TestAuthClient_RejectsBadConfig(t *testing.T) {
 		ServerSigningKey:  "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		NetworkPassphrase: testNetworkPassphrase,
 		HomeDomain:        "example.com",
-		TreasurySecret:    clientKP.Seed(),
+		Signer:            keystest.Signer(clientKP.Seed()),
 	}
 	_, err = NewAuthClient(good, nil, nil)
 	require.NoError(t, err)

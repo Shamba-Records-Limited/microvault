@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/stellaranchor"
 )
 
@@ -21,8 +22,8 @@ type Config struct {
 	NetworkPassphrase string
 	USDCIssuer        string
 
-	// Custodial treasury seed (S...). Required.
-	TreasurySecret string
+	// Signer is the custodial account's key, for SEP-10. Required.
+	Signer keys.Signer
 
 	// Optional REST API credentials for the FX Rate endpoint. Leave zero-
 	// valued to skip — Client.FXRate will be nil and callers must source
@@ -81,7 +82,7 @@ func New(cfg Config) (*Client, error) {
 		ServerSigningKey:  cfg.ServerSigningKey,
 		NetworkPassphrase: cfg.NetworkPassphrase,
 		USDCIssuer:        cfg.USDCIssuer,
-		TreasurySecret:    cfg.TreasurySecret,
+		Signer:            cfg.Signer,
 		HTTPClient:        cfg.HTTPClient,
 		Logger:            cfg.Logger,
 		JWTSafetyMargin:   cfg.JWTSafetyMargin,

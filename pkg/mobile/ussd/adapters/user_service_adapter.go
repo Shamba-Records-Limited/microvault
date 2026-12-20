@@ -9,12 +9,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stellar/go-stellar-sdk/keypair"
-	"github.com/tyler-smith/go-bip32"
 	"gorm.io/gorm"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/account"
 	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
-	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
 	"github.com/Shamba-Records-Limited/microvault/pkg/mobile/ussd"
 	"github.com/Shamba-Records-Limited/microvault/pkg/models"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar"
@@ -25,22 +23,19 @@ import (
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
 )
 
-const (
-	purposeIndex    = 44 + 0x80000000  // 44' (hardened)
-	coinIndex       = 148 + 0x80000000 // 148' (hardened) - Stellar
-	maxAccountIndex = 1<<31 - 1
-)
+// treasurySignerWeight is the treasury's weight on every borrower account.
+// The account's own key gets weight 0, so no threshold may exceed this.
+const treasurySignerWeight = 1
 
-// WalletConfig contains configuration for HD wallet derivation and Stellar account creation
+// WalletConfig is how borrower accounts are created on-chain.
 type WalletConfig struct {
-	MasterKey          *bip32.Key
-	TreasuryPrivateKey string
-	TreasuryPublicKey  string
-	USDCIssuer         string
-	EnableMultiSig     bool
-	LowThreshold       uint32
-	MediumThreshold    uint32
-	HighThreshold      uint32
+	// TreasuryPublicKey sponsors each account and is its multisig signer.
+	TreasuryPublicKey string
+	USDCIssuer        string
+	EnableMultiSig    bool
+	LowThreshold      uint32
+	MediumThreshold   uint32
+	HighThreshold     uint32
 }
 
 // AlertService escalates conditions that need a human. Optional — a nil
@@ -48,8 +43,7 @@ type WalletConfig struct {
 type AlertService = alerts.Service
 
 // userAdapterErr starts an error builder for registration and child-account
-// work. Derived key material is never an attribute — only addresses and
-// indices are.
+// work. Key material is never an attribute — only addresses and indices are.
 func userAdapterErr(op string) oops.OopsErrorBuilder {
 	return oops.In(pkgErrors.DomainIdentity).
 		Tags("registration").
@@ -82,23 +76,12 @@ func NewUserServiceAdapter(
 	logger *slog.Logger,
 	alerts AlertService,
 ) (*UserServiceAdapter, error) {
-	// Parse the treasury private key
-	treasuryKP := keypair.MustParseFull(walletCfg.TreasuryPrivateKey)
-
-	// Get the raw seed (32 bytes) from the Stellar keypair
-	// We'll use this as the master seed for BIP32 derivation
-	treasurySeed := treasuryKP.Seed()
-
-	// Create BIP32 master key from the treasury seed
-	// Note: BIP32 expects a seed, we'll use the Stellar seed bytes as entropy
-	masterKey, err := bip32.NewMasterKey([]byte(treasurySeed))
-	if err != nil {
-		return nil, userAdapterErr("new").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not create the master key")
+	if walletCfg.TreasuryPublicKey == "" {
+		return nil, userAdapterErr("new").Code(pkgErrors.CodeMissingDependency).Errorf("no treasury address configured")
 	}
-
-	// Set derived values
-	walletCfg.MasterKey = masterKey
-	walletCfg.TreasuryPublicKey = treasuryKP.Address()
+	if err := walletCfg.validateMultiSig(); err != nil {
+		return nil, err
+	}
 
 	if logger == nil {
 		logger = slog.Default()
@@ -113,6 +96,27 @@ func NewUserServiceAdapter(
 		logger:         logger.With("component", "user_service_adapter"),
 		alerts:         alerts,
 	}, nil
+}
+
+// validateMultiSig refuses settings that would leave borrower accounts
+// unusable. Creation keys are discarded, so the treasury must be a signer, and
+// a threshold above its weight could never be met.
+func (c WalletConfig) validateMultiSig() error {
+	errb := userAdapterErr("new").Code(pkgErrors.CodeInvalidConfig)
+	if !c.EnableMultiSig {
+		return errb.Errorf("ENABLE_MULTI_SIG must be true: account creation keys are not kept")
+	}
+	for name, v := range map[string]uint32{
+		"MULTI_SIG_LOW_THRESHOLD":    c.LowThreshold,
+		"MULTI_SIG_MEDIUM_THRESHOLD": c.MediumThreshold,
+		"MULTI_SIG_HIGH_THRESHOLD":   c.HighThreshold,
+	} {
+		if v < 1 || v > treasurySignerWeight {
+			return errb.With("setting", name, "value", v, "treasury_weight", treasurySignerWeight).
+				Errorf("multisig threshold must be at least 1 and at most the treasury's signer weight")
+		}
+	}
+	return nil
 }
 
 // alertOps escalates to the ops team, falling back to a log line when no alert
@@ -209,7 +213,8 @@ func (a *UserServiceAdapter) GetUserWithAccounts(ctx context.Context, userIDOrPh
 
 // buildSponsoredAccountReq assembles the sponsored-creation request for a child
 // keypair, including multi-sig config when enabled. Shared by the registration
-// path and EnsureOnChainAccount so both derive identical account parameters.
+// path and EnsureOnChainAccount so both build identical account parameters.
+// The child key signs only the creation transaction and is then dropped.
 func (a *UserServiceAdapter) buildSponsoredAccountReq(childKP *keypair.Full) stellar.CreateAccountRequest {
 	req := stellar.CreateAccountRequest{
 		ChildKeypair:    childKP,
@@ -219,7 +224,7 @@ func (a *UserServiceAdapter) buildSponsoredAccountReq(childKP *keypair.Full) ste
 	if a.walletConfig.EnableMultiSig {
 		req.MultiSigConfig = &stellar.MultiSigConfig{
 			TreasurySigner: a.walletConfig.TreasuryPublicKey,
-			TreasuryWeight: 1,
+			TreasuryWeight: treasurySignerWeight,
 			ChildWeight:    0,
 			LowThreshold:   a.walletConfig.LowThreshold,
 			MedThreshold:   a.walletConfig.MediumThreshold,
@@ -229,51 +234,45 @@ func (a *UserServiceAdapter) buildSponsoredAccountReq(childKP *keypair.Full) ste
 	return req
 }
 
-// EnsureOnChainAccount guarantees the child account at accountIndex exists on
-// the Stellar network, creating it (sponsored) if missing. The account is a
-// fund-less on-chain identity used for tracking/auditing, so lending must not
-// proceed without it. Idempotent and safe to call before each disbursement;
-// returns an error only when the account is absent and cannot be created.
-func (a *UserServiceAdapter) EnsureOnChainAccount(ctx context.Context, accountIndex int, address string) error {
+// EnsureOnChainAccount guarantees the child account at address exists on the
+// Stellar network and returns the address to use. The account is a fund-less
+// on-chain identity used for tracking/auditing, so lending must not proceed
+// without it. Creation keys are never kept, so an account that is not on-chain
+// is created at a new random address, which replaces the stored one before
+// submission. Idempotent and safe to call before each disbursement.
+func (a *UserServiceAdapter) EnsureOnChainAccount(ctx context.Context, address string) (string, error) {
 	if err := a.refuseConflict(ctx, address); err != nil {
-		return err
+		return "", err
 	}
 
 	exists, err := a.stellarService.AccountExists(ctx, address)
 	if err != nil {
-		return userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).Code(pkgErrors.CodeTransportFailed).
+		return "", userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).Code(pkgErrors.CodeTransportFailed).
 			Wrapf(fmt.Errorf("%w: %w", account.ErrChainCheckUnavailable, err), "could not check whether the account exists on-chain")
 	}
 	if exists {
-		return a.adoptExisting(ctx, address)
+		return address, a.adoptExisting(ctx, address)
 	}
 
-	childKP, err := a.deriveChildKeypair(accountIndex)
+	childKP, err := keypair.Random()
 	if err != nil {
-		return userAdapterErr("ensure_account").With(pkgErrors.AttrAccountIndex, accountIndex).Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not derive the child keypair")
+		return "", userAdapterErr("ensure_account").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not generate an account key")
 	}
-	if childKP.Address() != address {
-		return userAdapterErr("ensure_account").
-			With("derived_address", childKP.Address()).
-			With("stored_address", address).
-			With(pkgErrors.AttrAccountIndex, accountIndex).
-			Code(pkgErrors.CodeInvalidAddress).
-			Wrapf(account.ErrDerivedAddressMismatch, "the seed or index is wrong")
+	fresh := childKP.Address()
+	if a.accountService != nil {
+		if err := a.accountService.ReplaceUncreatedAddress(ctx, address, fresh); err != nil {
+			return "", userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).Code(pkgErrors.CodeStateWriteFailed).
+				Wrapf(err, "could not store the new account address")
+		}
 	}
 
 	if err := a.stellarService.CreateSponsoredAccount(ctx, a.buildSponsoredAccountReq(childKP)); err != nil {
-		// The account may have appeared between the check and the create (async
-		// registration finishing, a concurrent ensure) — re-check before failing.
-		if ok, e2 := a.stellarService.AccountExists(ctx, address); e2 == nil && ok {
-			a.confirmChainStatus(ctx, address)
-			return nil
-		}
-		return userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, address).Code(pkgErrors.CodeSubmitFailed).Wrapf(err, "could not create the on-chain account")
+		return "", userAdapterErr("ensure_account").With(pkgErrors.AttrAddress, fresh).Code(pkgErrors.CodeSubmitFailed).Wrapf(err, "could not create the on-chain account")
 	}
-	a.confirmChainStatus(ctx, address)
+	a.confirmChainStatus(ctx, fresh)
 	a.logger.InfoContext(ctx, "created missing on-chain account",
-		"address", address, "account_index", accountIndex)
-	return nil
+		"previous_address", address, "address", fresh)
+	return fresh, nil
 }
 
 // refuseConflict fails closed: an address whose derivation index was reused
@@ -356,27 +355,6 @@ func (a *UserServiceAdapter) createSponsoredAccountAsync(ctx context.Context, us
 	defer cancel()
 
 	address := req.ChildKeypair.Address()
-
-	// A newly derived address that already exists on-chain means the index was
-	// handed out twice, so this user's keypair is another user's. Creation
-	// cannot fix that — the existing account set its master key to weight 0 and
-	// can no longer sign for itself — and treating it as success would hand the
-	// borrower an account they do not control. Stop before submitting.
-	if exists, existsErr := a.stellarService.AccountExists(ctx, address); existsErr != nil {
-		a.logger.WarnContext(ctx, "could not check whether the derived account already exists",
-			"user_id", userID, "account_id", accountID, "address", address, "error", existsErr)
-	} else if exists {
-		a.setChainStatus(ctx, accountID, models.ChainStatusConflict)
-		a.logger.ErrorContext(ctx, "derivation index reused — derived account already exists on-chain",
-			"user_id", userID, "account_id", accountID, "address", address,
-			"error_code", pkgErrors.CodeDerivationIndexReused)
-		a.alertOps(logging.With(ctx, slog.String(alerts.AttrAccount, accountID), slog.String(pkgErrors.AttrUserID, userID)), "Stellar derivation index reused",
-			fmt.Sprintf("User %s account %s derived %s, which already exists on-chain. "+
-				"account_index_seq has been rewound: two users now derive one keypair. "+
-				"Do not retry — re-arm ACCOUNT_INDEX_BASE above the on-chain "+
-				"high-water mark and re-issue this account.", userID, accountID, address))
-		return
-	}
 
 	const attempts = 3
 	var err error
@@ -580,8 +558,8 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 		return nil, nil, userAdapterErr("register").Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not create the user")
 	}
 
-	// Get next GLOBAL account index within transaction
-	// BIP44 derivation requires globally unique index to avoid keypair collisions
+	// The global account index identifies the account to anchors (see
+	// stellaranchor.ChildAccountMemo).
 	accountIndex, err := a.accountService.GetNextAccountIndexWithTx(ctx, tx)
 	if err != nil {
 		tx.Rollback()
@@ -589,11 +567,10 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 	}
 	a.logger.InfoContext(ctx, "assigned global account index", slog.Int("account_index", accountIndex), slog.String("user_id", userResp.ID))
 
-	// Derive child keypair using BIP44
-	childKP, err := a.deriveChildKeypair(accountIndex)
+	childKP, err := keypair.Random()
 	if err != nil {
 		tx.Rollback()
-		return nil, nil, userAdapterErr("register").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not derive the child keypair")
+		return nil, nil, userAdapterErr("register").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not generate an account key")
 	}
 
 	// Build the sponsored-account creation request. The on-chain submit is
@@ -603,10 +580,8 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 
 	// Create account record in database with transaction
 	accountResp, err := a.accountService.CreateWithTx(ctx, tx, account.CreateAccountRequest{
-		UserID:    userResp.ID,
-		PublicKey: childKP.Address(),
-		// Stored verbatim: account_index is the BIP-44 derivation index, so
-		// public_key must always re-derive from it exactly.
+		UserID:       userResp.ID,
+		PublicKey:    childKP.Address(),
 		AccountIndex: &accountIndex,
 	})
 	if err != nil {
@@ -656,48 +631,4 @@ func (a *UserServiceAdapter) RegisterUser(ctx context.Context, req *ussd.Registe
 	}
 
 	return userMap, []any{accountMap}, nil
-}
-
-// DeriveChildAddress returns the address derived from accountIndex, so an
-// operator tool can compare it with the stored one without the private key.
-func (a *UserServiceAdapter) DeriveChildAddress(accountIndex int) (string, error) {
-	kp, err := a.deriveChildKeypair(accountIndex)
-	if err != nil {
-		return "", err
-	}
-	return kp.Address(), nil
-}
-
-// deriveChildKeypair derives a child keypair using BIP44 path: m/44'/148'/accountIndex'
-func (a *UserServiceAdapter) deriveChildKeypair(accountIndex int) (*keypair.Full, error) {
-	errb := userAdapterErr("derive_keypair").With(pkgErrors.AttrAccountIndex, accountIndex).Code(pkgErrors.CodeBuildFailed)
-
-	if accountIndex < 0 || accountIndex > maxAccountIndex {
-		return nil, errb.Errorf("account index out of the hardened range")
-	}
-
-	purpose, err := a.walletConfig.MasterKey.NewChildKey(purposeIndex)
-	if err != nil {
-		return nil, errb.With("bip44_level", "purpose").Wrapf(err, "could not derive a BIP44 level")
-	}
-
-	coinType, err := purpose.NewChildKey(coinIndex)
-	if err != nil {
-		return nil, errb.With("bip44_level", "coin_type").Wrapf(err, "could not derive a BIP44 level")
-	}
-
-	accountKey, err := coinType.NewChildKey(uint32(accountIndex) + bip32.FirstHardenedChild)
-	if err != nil {
-		return nil, errb.With("bip44_level", "account").Wrapf(err, "could not derive a BIP44 level")
-	}
-
-	if len(accountKey.Key) != 32 {
-		return nil, errb.With("key_len", len(accountKey.Key)).Errorf("derived key is not 32 bytes")
-	}
-	childKP, err := keypair.FromRawSeed([32]byte(accountKey.Key))
-	if err != nil {
-		return nil, errb.Wrapf(err, "could not build a Stellar keypair from the derived seed")
-	}
-
-	return childKP, nil
 }

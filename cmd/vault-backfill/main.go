@@ -15,6 +15,7 @@ import (
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/config"
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keyring"
 	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/rpc"
@@ -50,8 +51,15 @@ func main() {
 	fmt.Printf("Scanned ledgers %d-%d (the RPC node's full retained window)\n", oldest, latest)
 	fmt.Printf("Found %d unique addresses across deposit/mint/transfer events\n", len(addresses))
 
+	kr, err := keyring.Load(ctx, cfg, keyring.Request{
+		keyring.Treasury:   keyring.Read,
+		keyring.Compliance: keyring.SignIfPresent,
+	})
+	if err != nil {
+		log.Fatalf("Failed to load signing keys: %v", err)
+	}
 	stellarSvc := stellar.NewService(rpcClient, cfg.Stellar.NetworkPassphrase,
-		cfg.Stellar.TreasurySecretKey, cfg.Stellar.AdminSecretKey, cfg.Stellar.ContractID, cfg.Stellar.USDCIssuer)
+		kr.Get(keyring.Treasury), cfg.Stellar.ContractID, cfg.Stellar.USDCIssuer)
 
 	var missing []string
 	for _, addr := range addresses {
@@ -74,14 +82,14 @@ func main() {
 		fmt.Println("\nNothing was sent. Re-run with --confirm to allow_depositor each of these.")
 		return
 	}
-	if cfg.Compliance.ComplianceRoleSecretKey == "" {
-		log.Fatal("compliance role secret key is not configured")
+	if !kr.Has(keyring.Compliance) {
+		log.Fatal("compliance role key is not configured")
 	}
 	if len(missing) == 0 {
 		return
 	}
 
-	complianceSvc := stellarSvc.WithComplianceRole(cfg.Compliance.ComplianceRoleSecretKey)
+	complianceSvc := stellarSvc.WithComplianceRole(kr.Get(keyring.Compliance))
 	for _, addr := range missing {
 		if err := complianceSvc.AllowDepositor(ctx, addr); err != nil {
 			slog.ErrorContext(ctx, "FAILED to allow", slog.String("addr", addr), slog.Any("error", err))

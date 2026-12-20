@@ -12,6 +12,7 @@ import (
 	"github.com/samber/oops"
 
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keystest"
 	stellartesting "github.com/Shamba-Records-Limited/microvault/pkg/stellar/testing"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/types"
 )
@@ -28,8 +29,7 @@ func newTestService(mockClient *stellartesting.MockRPCClient) Service {
 	return NewServiceWithClient(
 		mockClient,
 		stellartesting.TestNetworkPassphrase,
-		keys.TreasurySecret,
-		keys.AdminSecret,
+		keystest.Signer(keys.TreasurySecret),
 		keys.ContractID,
 	)
 }
@@ -563,8 +563,7 @@ func TestGetContractAddress(t *testing.T) {
 	svc := NewServiceWithClient(
 		mockClient,
 		stellartesting.TestNetworkPassphrase,
-		keys.TreasurySecret,
-		keys.AdminSecret,
+		keystest.Signer(keys.TreasurySecret),
 		keys.ContractID,
 	).(*service)
 
@@ -580,8 +579,7 @@ func TestGetContractAddress_InvalidContractID(t *testing.T) {
 	svc := NewServiceWithClient(
 		mockClient,
 		stellartesting.TestNetworkPassphrase,
-		keys.TreasurySecret,
-		keys.AdminSecret,
+		keystest.Signer(keys.TreasurySecret),
 		"invalid-contract-id",
 	).(*service)
 
@@ -597,8 +595,7 @@ func TestBuildInvokeContractOp(t *testing.T) {
 	svc := NewServiceWithClient(
 		mockClient,
 		stellartesting.TestNetworkPassphrase,
-		keys.TreasurySecret,
-		keys.AdminSecret,
+		keystest.Signer(keys.TreasurySecret),
 		keys.ContractID,
 	).(*service)
 

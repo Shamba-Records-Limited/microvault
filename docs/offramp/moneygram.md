@@ -195,8 +195,8 @@ Everything tunable on the MG off-ramp. All live under `MoneyGramConfig`
 | `MONEYGRAM_HOME_DOMAIN` | MG's anchor home domain (used to resolve the SEP-1 TOML) |
 | `MONEYGRAM_SERVER_SIGNING_KEY` | MG's anchor signing key, pinned & validated against the TOML |
 | `MONEYGRAM_USDC_ISSUER` (or `USDC_ISSUER`) | The USDC asset issuer |
-| `MONEYGRAM_AUTH_SECRET` (or `TREASURY_SECRET_KEY`) | Signs SEP-10 auth; must be a valid Stellar secret |
-| `MONEYGRAM_FUNDS_SECRET` (or `TREASURY_SECRET_KEY`) | The funds wallet, withdrawal source |
+| Key `moneygram-auth` | Signs SEP-10 auth. In OpenBao, or with `KEY_SOURCE=env` from `MONEYGRAM_AUTH_SECRET` (else `TREASURY_SECRET_KEY`) |
+| Key `moneygram-funds` | The funds wallet, withdrawal source. In OpenBao, or with `KEY_SOURCE=env` from `MONEYGRAM_FUNDS_SECRET` (else `TREASURY_SECRET_KEY`) |
 
 ### Optional / cadence
 

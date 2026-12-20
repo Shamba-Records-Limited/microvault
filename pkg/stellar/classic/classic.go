@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys"
 	"github.com/Shamba-Records-Limited/microvault/pkg/telemetry"
 
 	"github.com/stellar/go-stellar-sdk/clients/rpcclient"
@@ -67,7 +68,7 @@ func classicErr(op string) oops.OopsErrorBuilder {
 type service struct {
 	rpcClient         RPCClient
 	networkPassphrase string
-	treasurySecretKey string
+	treasury          keys.Signer
 	usdcIssuer        string
 	logger            *slog.Logger
 }
@@ -76,13 +77,13 @@ type service struct {
 func NewService(
 	rpcClient *rpcclient.Client,
 	networkPassphrase string,
-	treasurySecretKey string,
+	treasury keys.Signer,
 	usdcIssuer string,
 ) Service {
 	return &service{
 		rpcClient:         rpcClient,
 		networkPassphrase: networkPassphrase,
-		treasurySecretKey: treasurySecretKey,
+		treasury:          treasury,
 		usdcIssuer:        usdcIssuer,
 		logger:            slog.Default().With(slog.String("service", "classic")),
 	}
@@ -92,13 +93,13 @@ func NewService(
 func NewServiceWithClient(
 	rpcClient RPCClient,
 	networkPassphrase string,
-	treasurySecretKey string,
+	treasury keys.Signer,
 	usdcIssuer string,
 ) Service {
 	return &service{
 		rpcClient:         rpcClient,
 		networkPassphrase: networkPassphrase,
-		treasurySecretKey: treasurySecretKey,
+		treasury:          treasury,
 		usdcIssuer:        usdcIssuer,
 		logger:            slog.Default().With(slog.String("service", "classic")),
 	}
@@ -107,11 +108,7 @@ func NewServiceWithClient(
 // sourceAddress is the account every classic submission here is sourced
 // from, and so the key its submissions are serialised on.
 func (s *service) sourceAddress() string {
-	kp, err := keypair.ParseFull(s.treasurySecretKey)
-	if err != nil {
-		return ""
-	}
-	return kp.Address()
+	return s.treasury.Address()
 }
 
 // CreateSponsoredAccount implements the classic create account operation through sponsorship.
@@ -125,11 +122,8 @@ func (s *service) CreateSponsoredAccount(ctx context.Context, req types.CreateAc
 
 // createSponsoredAccount is CreateSponsoredAccount without the span.
 func (s *service) createSponsoredAccount(ctx context.Context, req types.CreateAccountRequest) error {
-	// 1. Parse sponsor keypair
-	sponsorKP := keypair.MustParseFull(s.treasurySecretKey)
-
 	// 2. Get sponsor account from network
-	sponsorAccount, err := s.rpcClient.LoadAccount(ctx, sponsorKP.Address())
+	sponsorAccount, err := s.rpcClient.LoadAccount(ctx, s.treasury.Address())
 	if err != nil {
 		return types.ErrFailedToLoadAccount
 	}
@@ -191,8 +185,8 @@ func (s *service) createSponsoredAccount(ctx context.Context, req types.CreateAc
 		return types.ErrFailedToBuildTransaction
 	}
 
-	// 5. Sign transaction with network passphrase and sponsor keypair
-	tx, err = tx.Sign(s.networkPassphrase, sponsorKP)
+	// 5. Sign with the treasury
+	tx, err = keys.SignTx(ctx, tx, s.networkPassphrase, s.treasury)
 	if err != nil {
 		s.logger.ErrorContext(ctx, "CreateSponsoredAccount: failed to sign transaction with sponsor key", slog.Any("error", err))
 		return types.ErrFailedToSignWithSponsorKey
@@ -287,11 +281,8 @@ func (s *service) EstablishSponsoredTrustline(ctx context.Context, req types.Est
 
 // establishSponsoredTrustline is EstablishSponsoredTrustline without the span.
 func (s *service) establishSponsoredTrustline(ctx context.Context, req types.EstablishTrustlineRequest) error {
-	// 1. Parse sponsor keypair
-	sponsorKP := keypair.MustParseFull(s.treasurySecretKey)
-
 	// 2. Get sponsor account from network
-	sponsorAccount, err := s.rpcClient.LoadAccount(ctx, sponsorKP.Address())
+	sponsorAccount, err := s.rpcClient.LoadAccount(ctx, s.treasury.Address())
 	if err != nil {
 		return types.ErrFailedToLoadAccount
 	}
@@ -340,8 +331,8 @@ func (s *service) establishSponsoredTrustline(ctx context.Context, req types.Est
 		return types.ErrFailedToBuildTransaction
 	}
 
-	// 6. Sign with sponsor keypair
-	tx, err = tx.Sign(s.networkPassphrase, sponsorKP)
+	// 6. Sign with the treasury
+	tx, err = keys.SignTx(ctx, tx, s.networkPassphrase, s.treasury)
 	if err != nil {
 		s.logger.ErrorContext(ctx, "EstablishSponsoredTrustline: failed to sign transaction with sponsor key", slog.Any("error", err))
 		return types.ErrFailedToSignWithSponsorKey
@@ -470,9 +461,8 @@ func (s *service) sponsoredPaymentTransaction(ctx context.Context, req types.Spo
 	}
 
 	// 3. Build sponsored payment transaction operations
-	sponsorKP := keypair.MustParseFull(s.treasurySecretKey)
 
-	sponsorAccount, err := s.rpcClient.LoadAccount(ctx, sponsorKP.Address())
+	sponsorAccount, err := s.rpcClient.LoadAccount(ctx, s.treasury.Address())
 	if err != nil {
 		return nil, types.ErrFailedToLoadAccount
 	}
@@ -515,7 +505,7 @@ func (s *service) sponsoredPaymentTransaction(ctx context.Context, req types.Spo
 	}
 
 	// 5. Sign transaction
-	tx, err = tx.Sign(s.networkPassphrase, sponsorKP)
+	tx, err = keys.SignTx(ctx, tx, s.networkPassphrase, s.treasury)
 	if err != nil {
 		s.logger.ErrorContext(ctx, "SponsoredPaymentTransaction: failed to sign transaction with sponsor key", slog.Any("error", err))
 		return nil, types.ErrFailedToSignWithSponsorKey
@@ -679,9 +669,8 @@ func (s *service) sendUSDC(ctx context.Context, req types.SendUSDCRequest) (*typ
 	}
 
 	// 3. Build treasury payment transaction
-	treasuryKP := keypair.MustParseFull(s.treasurySecretKey)
 
-	treasuryAccount, err := s.rpcClient.LoadAccount(ctx, treasuryKP.Address())
+	treasuryAccount, err := s.rpcClient.LoadAccount(ctx, s.treasury.Address())
 	if err != nil {
 		return nil, types.ErrFailedToLoadAccount
 	}
@@ -723,7 +712,7 @@ func (s *service) sendUSDC(ctx context.Context, req types.SendUSDCRequest) (*typ
 	}
 
 	// 4. Sign with treasury key
-	tx, err = tx.Sign(s.networkPassphrase, treasuryKP)
+	tx, err = keys.SignTx(ctx, tx, s.networkPassphrase, s.treasury)
 	if err != nil {
 		s.logger.ErrorContext(ctx, "SendUSDC: failed to sign transaction", slog.String("error", err.Error()))
 		return nil, types.ErrFailedToSignWithSponsorKey

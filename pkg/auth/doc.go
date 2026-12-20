@@ -18,7 +18,7 @@
 //
 // # Key separation
 //
-// The challenge signing key (StellarConfig.ServerSecretKey) must differ from the admin
+// The challenge signing key (the server key) must differ from the admin
 // key it authenticates, and both NewChallengeService and config loading reject a shared
 // key. Because a challenge is handed out already signed, a shared key would let an
 // unsigned echo of that challenge satisfy verification. Verification additionally skips

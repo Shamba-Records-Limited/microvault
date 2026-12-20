@@ -5,7 +5,6 @@ import (
 	"log/slog"
 
 	"github.com/samber/oops"
-	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
@@ -43,9 +42,7 @@ func (s *service) BorrowFromVault(ctx context.Context, req types.BorrowRequest) 
 		return nil, errb.Code(pkgErrors.CodeInvalidAmount).Wrapf(types.ErrInvalidTransactionAmount, "borrow amount must be positive")
 	}
 
-	treasuryKP := keypair.MustParseFull(s.treasuryPrivateKey)
-
-	treasuryAddr, _ := addressToScVal(treasuryKP.Address())
+	treasuryAddr, _ := addressToScVal(s.treasury.Address())
 	recipientAddr, err := addressToScVal(req.RecipientAddress)
 	if err != nil {
 		return nil, errb.Code(pkgErrors.CodeInvalidAddress).Wrapf(err, "recipient address is not a valid Stellar address")
@@ -54,7 +51,7 @@ func (s *service) BorrowFromVault(ctx context.Context, req types.BorrowRequest) 
 
 	args := []xdr.ScVal{treasuryAddr, recipientAddr, amountVal}
 
-	txResp, err := s.invokeSigned(ctx, treasuryKP, fnName, args, errb)
+	txResp, err := s.invokeSigned(ctx, s.treasury, fnName, args, errb)
 	if err != nil {
 		return nil, err
 	}
@@ -134,9 +131,7 @@ func (s *service) repay(ctx context.Context, borrowerAddress string, amount int6
 		return nil, errb.Code(pkgErrors.CodeInvalidAmount).Wrapf(types.ErrInvalidTransactionAmount, "repay amount must be positive")
 	}
 
-	treasuryKP := keypair.MustParseFull(s.treasuryPrivateKey)
-
-	treasuryAddr, _ := addressToScVal(treasuryKP.Address())
+	treasuryAddr, _ := addressToScVal(s.treasury.Address())
 	amountVal := i128ToScVal(amount)
 
 	args := []xdr.ScVal{treasuryAddr, amountVal}
@@ -148,7 +143,7 @@ func (s *service) repay(ctx context.Context, borrowerAddress string, amount int6
 		args = []xdr.ScVal{treasuryAddr, borrowerAddr, amountVal}
 	}
 
-	txResp, err := s.invokeSignedHooked(ctx, treasuryKP, fnName, args, errb, onSigned)
+	txResp, err := s.invokeSignedHooked(ctx, s.treasury, fnName, args, errb, onSigned)
 	if err != nil {
 		return nil, err
 	}
@@ -197,16 +192,14 @@ func (s *service) BumpYield(ctx context.Context, req types.BumpYieldRequest) (*t
 		return nil, errb.Code(pkgErrors.CodeInvalidAmount).Wrapf(types.ErrInvalidTransactionAmount, "contribution amount must be positive")
 	}
 
-	treasuryKP := keypair.MustParseFull(s.treasuryPrivateKey)
-
 	// The treasury is both the authorizer and the source of the funds, so
 	// "from" is the treasury address.
-	treasuryAddr, _ := addressToScVal(treasuryKP.Address())
+	treasuryAddr, _ := addressToScVal(s.treasury.Address())
 	amountVal := i128ToScVal(req.Amount)
 
 	args := []xdr.ScVal{treasuryAddr, amountVal}
 
-	txResp, err := s.invokeSigned(ctx, treasuryKP, fnName, args, errb)
+	txResp, err := s.invokeSigned(ctx, s.treasury, fnName, args, errb)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +231,7 @@ func (s *service) BumpYield(ctx context.Context, req types.BumpYieldRequest) (*t
 
 // ProcessQueue fills queued redemptions from idle liquidity, oldest first,
 // touching at most maxEntries requests. The contract call is permissionless,
-// so it is signed with the admin key rather than the treasury key.
+// so the treasury signs it.
 func (s *service) ProcessQueue(ctx context.Context, maxEntries uint32) (*types.ProcessQueueResponse, error) {
 	const fnName = "process_queue"
 
@@ -247,11 +240,10 @@ func (s *service) ProcessQueue(ctx context.Context, maxEntries uint32) (*types.P
 		return nil, errb.Code(pkgErrors.CodeInvalidAmount).Errorf("max entries must be positive")
 	}
 
-	adminKP := keypair.MustParseFull(s.adminPrivateKey)
 	maxVal := xdr.Uint32(maxEntries)
 	args := []xdr.ScVal{{Type: xdr.ScValTypeScvU32, U32: &maxVal}}
 
-	txResp, err := s.invokeSigned(ctx, adminKP, fnName, args, errb)
+	txResp, err := s.invokeSigned(ctx, s.treasury, fnName, args, errb)
 	if err != nil {
 		return nil, err
 	}
@@ -278,9 +270,7 @@ func (s *service) ProcessQueue(ctx context.Context, maxEntries uint32) (*types.P
 func (s *service) AccrueInterest(ctx context.Context) error {
 	const fnName = "accrue"
 
-	treasuryKP := keypair.MustParseFull(s.treasuryPrivateKey)
-
-	txResp, err := s.invokeSigned(ctx, treasuryKP, fnName, nil, treasuryErr(fnName))
+	txResp, err := s.invokeSigned(ctx, s.treasury, fnName, nil, treasuryErr(fnName))
 	if err != nil {
 		return err
 	}
