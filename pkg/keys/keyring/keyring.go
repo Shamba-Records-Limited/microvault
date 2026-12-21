@@ -185,6 +185,9 @@ func loadOpenBao(ctx context.Context, cfg config.OpenBaoConfig, req Request) (*K
 	return kr, nil
 }
 
+// checkDistinct rejects a server or compliance key equal to the treasury, any
+// of the three equal to the admin key, and a reserve address equal to the
+// treasury.
 func (k *Keyring) checkDistinct(cfg *config.Config) error {
 	errb := keyringErr("check_distinct").Code(pkgErrors.CodeInvalidConfig)
 	if a := k.Address(Server); a != "" && a == k.Address(Treasury) {
