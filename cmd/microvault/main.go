@@ -40,6 +40,7 @@ import (
 	"github.com/Shamba-Records-Limited/microvault/pkg/pilot"
 	"github.com/Shamba-Records-Limited/microvault/pkg/pin"
 	"github.com/Shamba-Records-Limited/microvault/pkg/repository"
+	"github.com/Shamba-Records-Limited/microvault/pkg/secrets"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/sourcelock"
 	"github.com/Shamba-Records-Limited/microvault/pkg/user"
@@ -66,10 +67,25 @@ func main() {
 		log.Fatalf("Failed to set up tracing: %v", err)
 	}
 
-	// Load configuration on startup
-	cfg, err := config.New()
+	bootCtx, bootCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	boot, err := secrets.Boot(bootCtx, secrets.Request{
+		secrets.Platform:       secrets.Required,
+		secrets.YellowCard:     secrets.Required,
+		secrets.AfricasTalking: secrets.IfPresent,
+		secrets.MobileSasa:     secrets.IfPresent,
+		secrets.Mpesa:          secrets.IfPresent,
+		secrets.Airtel:         secrets.IfPresent,
+	})
+	bootCancel()
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
+	}
+	cfg := boot.Config
+	if err := cfg.Auth.Validate(); err != nil {
+		log.Fatalf("Auth configuration is invalid: %v", err)
+	}
+	if err := cfg.Payments.YellowCard.Validate(); err != nil {
+		log.Fatalf("YellowCard configuration is invalid: %v", err)
 	}
 
 	// Core does not construct a Daraja client, but it does receive Daraja's
@@ -91,7 +107,7 @@ func main() {
 	kr, err := keyring.Load(keyCtx, cfg, keyring.Request{
 		keyring.Treasury: keyring.Sign,
 		keyring.Server:   keyring.Sign,
-	})
+	}, keyring.WithClient(boot.OpenBao))
 	keyCancel()
 	if err != nil {
 		log.Fatalf("Failed to load signing keys: %v", err)

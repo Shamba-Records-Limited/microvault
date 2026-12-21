@@ -72,16 +72,33 @@ func (k *Keyring) Address(name Name) string {
 	return ""
 }
 
+// Option changes how Load works.
+type Option func(*options)
+
+type options struct {
+	client *openbao.Client
+}
+
+// WithClient makes Load use an OpenBao client already logged in for this
+// process. A nil client is ignored.
+func WithClient(c *openbao.Client) Option {
+	return func(o *options) { o.client = c }
+}
+
 // Load builds the keys req asks for from cfg.Keys and checks that keys which
 // must differ do.
-func Load(ctx context.Context, cfg *config.Config, req Request) (*Keyring, error) {
+func Load(ctx context.Context, cfg *config.Config, req Request, opts ...Option) (*Keyring, error) {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
 	var (
 		kr  *Keyring
 		err error
 	)
 	switch cfg.Keys.Source {
 	case config.KeySourceOpenBao:
-		kr, err = loadOpenBao(ctx, cfg.Keys.OpenBao, req)
+		kr, err = loadOpenBao(ctx, cfg.Keys.OpenBao, o.client, req)
 	case config.KeySourceEnv, "":
 		kr, err = loadEnv(cfg, req)
 	default:
@@ -151,16 +168,19 @@ func loadEnv(cfg *config.Config, req Request) (*Keyring, error) {
 	return kr, nil
 }
 
-func loadOpenBao(ctx context.Context, cfg config.OpenBaoConfig, req Request) (*Keyring, error) {
-	client, err := openbao.New(openbao.Config{
-		Address:    cfg.Address,
-		RoleID:     cfg.RoleID,
-		SecretID:   cfg.SecretID,
-		CACertFile: cfg.CACertFile,
-		Mount:      cfg.Mount,
-	})
-	if err != nil {
-		return nil, err
+func loadOpenBao(ctx context.Context, cfg config.OpenBaoConfig, client *openbao.Client, req Request) (*Keyring, error) {
+	if client == nil {
+		var err error
+		client, err = openbao.New(openbao.Config{
+			Address:    cfg.Address,
+			RoleID:     cfg.RoleID,
+			SecretID:   cfg.SecretID,
+			CACertFile: cfg.CACertFile,
+			Mount:      cfg.Mount,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	kr := &Keyring{signers: make(map[Name]keys.Signer, len(req))}
 	for _, name := range sortedNames(req) {

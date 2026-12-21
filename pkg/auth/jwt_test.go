@@ -78,3 +78,26 @@ func TestShouldRefresh(t *testing.T) {
 		t.Error("nil ExpiresAt should not refresh")
 	}
 }
+
+// An empty secret would sign and accept tokens anyone can forge, so both
+// directions refuse.
+func TestJWT_EmptySecretRefuses(t *testing.T) {
+	signed := testJWT(time.Hour, 10*time.Minute)
+	tok, _, err := signed.GenerateToken("GABC...ADMIN")
+	if err != nil {
+		t.Fatalf("GenerateToken: %v", err)
+	}
+	empty := NewJWTService(&config.AuthConfig{JWTExpiration: time.Hour})
+	if _, _, err := empty.GenerateToken("GABC...ADMIN"); err == nil {
+		t.Error("GenerateToken with no secret should fail")
+	}
+	forged, err := jwt.NewWithClaims(jwt.SigningMethodHS256, &Claims{AdminPublicKey: "GABC...ADMIN",
+		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))}}).
+		SignedString([]byte(""))
+	if err == nil {
+		tok = forged
+	}
+	if _, err := empty.ValidateToken(tok); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("ValidateToken with no secret = %v, want ErrInvalidToken", err)
+	}
+}

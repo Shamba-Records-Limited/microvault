@@ -44,6 +44,10 @@ func (s *JWTService) GenerateToken(adminPublicKey string) (string, time.Time, er
 
 // GenerateTokenWithRole is GenerateToken for a signer with a role.
 func (s *JWTService) GenerateTokenWithRole(adminPublicKey, role string) (string, time.Time, error) {
+	if s.config.JWTSecret == "" {
+		return "", time.Time{}, oops.In(pkgErrors.DomainIdentity).Tags("auth", "jwt").
+			Code(pkgErrors.CodeInvalidConfig).Errorf("JWT secret is not configured")
+	}
 	now := time.Now()
 	expiresAt := now.Add(s.config.JWTExpiration)
 
@@ -73,6 +77,9 @@ func (s *JWTService) GenerateTokenWithRole(adminPublicKey, role string) (string,
 // It verifies the signature using HMAC-SHA256 and ensures the token hasn't expired.
 // Returns the extracted claims if valid, or an error if validation fails.
 func (s *JWTService) ValidateToken(tokenString string) (*Claims, error) {
+	if s.config.JWTSecret == "" {
+		return nil, ErrInvalidToken
+	}
 	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
 		// Verify signing method is HMAC
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {

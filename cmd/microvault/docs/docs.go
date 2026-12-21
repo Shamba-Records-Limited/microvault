@@ -1037,6 +1037,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/fiber.Error"
                         }
+                    },
+                    "503": {
+                        "description": "Webhook verification is not configured",
+                        "schema": {
+                            "$ref": "#/definitions/fiber.Error"
+                        }
                     }
                 }
             }

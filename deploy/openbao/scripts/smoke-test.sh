@@ -1,8 +1,9 @@
 #!/bin/sh
 # Starts IMAGE against throwaway host files, imports a random seed for every
-# key named, then runs check-deployment.sh for each role:
-#   smoke-test.sh <image> <role>:<secret-env>:<key>[,<key>...] ...
-# e.g. smoke-test.sh microvault-openbao microvault:OPENBAO_MICROVAULT_SECRET_ID:treasury,server
+# key named, writes random values to every KV path, then runs
+# check-deployment.sh for each role:
+#   smoke-test.sh <image> <role>:<secret-env>:<key>[,<key>...][:<kv-path>[,<kv-path>...]] ...
+# e.g. smoke-test.sh microvault-openbao microvault:OPENBAO_MICROVAULT_SECRET_ID:treasury,server:platform,yellowcard
 # Needs docker and go.
 set -eu
 
@@ -45,10 +46,14 @@ for spec in "$@"; do
   role=${spec%%:*}
   rest=${spec#*:}
   var=${rest%%:*}
+  rest=${rest#*:}
+  roleKeys=${rest%%:*}
+  rolePaths=""
+  case $rest in *:*) rolePaths=${rest#*:} ;; esac
   secret=$(randhex)
   envs="$envs -e $var=$secret"
-  echo "$role $secret ${rest#*:}" >> "$WORK/roles"
-  for k in $(echo "${rest#*:}" | tr ',' ' '); do
+  echo "$role $secret $roleKeys $rolePaths" >> "$WORK/roles"
+  for k in $(echo "$roleKeys" | tr ',' ' '); do
     case " $keys " in *" $k "*) ;; *) keys="$keys $k" ;; esac
   done
 done
@@ -92,9 +97,15 @@ GO
 set -- $keys
 (cd "$CORE" && GOWORK=off go run "$WORK/seeds.go" $#) | docker exec -i "$ID" import-keys.sh "$@" 2>/dev/null
 
+for p in $(docker exec "$ID" put-secrets.sh --paths); do
+  for _ in $(docker exec "$ID" put-secrets.sh --fields "$p"); do randhex; echo; done |
+    docker exec -i "$ID" put-secrets.sh "$p" >/dev/null 2>&1
+done
+
 failed=0
-while read -r role secret roleKeys; do
+while read -r role secret roleKeys rolePaths; do
   # shellcheck disable=SC2046
-  sh "$HERE/check-deployment.sh" "$ID" "$ID" "$role" "$secret" $(echo "$roleKeys" | tr ',' ' ') || failed=1
+  sh "$HERE/check-deployment.sh" "$ID" "$ID" "$role" "$secret" $(echo "$roleKeys" | tr ',' ' ') \
+    -- $(echo "$rolePaths" | tr ',' ' ') || failed=1
 done < "$WORK/roles"
 exit $failed

@@ -43,23 +43,24 @@ func NewWebhookController(eventHandler webhook.WebhookEventHandler, apiKey, secr
 // @Failure 400 {object} fiber.Error "Invalid webhook payload"
 // @Failure 401 {object} fiber.Error "Signature verification failed"
 // @Failure 500 {object} fiber.Error "Failed to process webhook"
+// @Failure 503 {object} fiber.Error "Webhook verification is not configured"
 // @Router /api/v1/webhooks/yellowcard [post]
 func (ctrl *WebhookController) HandleYellowCardWebhook(c fiber.Ctx) error {
-	// 1. Verify HMAC signature if the secret key is configured.
-	if ctrl.secretKey != "" {
-		signature := c.Get("X-YC-Signature")
-		if signature == "" {
-			return fiber.NewError(fiber.StatusUnauthorized, "missing webhook signature")
-		}
-
-		mac := hmac.New(sha256.New, []byte(ctrl.secretKey))
-		mac.Write(c.Body())
-		expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-
-		if !hmac.Equal([]byte(signature), []byte(expected)) {
-			slog.ErrorContext(c.Context(), "yellowcard webhook: signature mismatch")
-			return fiber.NewError(fiber.StatusUnauthorized, "invalid webhook signature")
-		}
+	// 1. Verify the HMAC signature; without a secret nothing can be verified.
+	if ctrl.secretKey == "" {
+		slog.ErrorContext(c.Context(), "yellowcard webhook: secret key not configured")
+		return fiber.NewError(fiber.StatusServiceUnavailable, "webhook verification is not configured")
+	}
+	signature := c.Get("X-YC-Signature")
+	if signature == "" {
+		return fiber.NewError(fiber.StatusUnauthorized, "missing webhook signature")
+	}
+	mac := hmac.New(sha256.New, []byte(ctrl.secretKey))
+	mac.Write(c.Body())
+	expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(signature), []byte(expected)) {
+		slog.ErrorContext(c.Context(), "yellowcard webhook: signature mismatch")
+		return fiber.NewError(fiber.StatusUnauthorized, "invalid webhook signature")
 	}
 
 	// 2. Parse the webhook event.

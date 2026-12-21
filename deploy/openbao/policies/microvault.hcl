@@ -12,3 +12,23 @@ path "transit/keys/server" {
 path "transit/sign/server" {
   capabilities = ["update"]
 }
+
+# Application secrets this service reads at boot.
+path "secret/data/platform" {
+  capabilities = ["read"]
+}
+path "secret/data/yellowcard" {
+  capabilities = ["read"]
+}
+path "secret/data/africastalking" {
+  capabilities = ["read"]
+}
+path "secret/data/mobilesasa" {
+  capabilities = ["read"]
+}
+path "secret/data/mpesa" {
+  capabilities = ["read"]
+}
+path "secret/data/airtel" {
+  capabilities = ["read"]
+}

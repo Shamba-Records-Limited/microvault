@@ -20,6 +20,7 @@ import (
 	"github.com/Shamba-Records-Limited/microvault/pkg/config"
 	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/mpesa"
+	"github.com/Shamba-Records-Limited/microvault/pkg/secrets"
 )
 
 func main() {
@@ -30,10 +31,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	cfg, err := config.New()
+	boot, err := secrets.Boot(context.Background(), secrets.Request{secrets.Mpesa: secrets.Required})
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
+	cfg := boot.Config
 	if err := cfg.Payments.Mpesa.Validate(cfg.Server.ServerEnvironment); err != nil {
 		log.Fatalf("M-Pesa config invalid: %v", err)
 	}
