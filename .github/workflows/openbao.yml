@@ -81,7 +81,7 @@ jobs:
       - name: Smoke test
         run: |
           sh deploy/openbao/scripts/smoke-test.sh "${{ steps.vars.outputs.image }}" \
-            microvault:OPENBAO_MICROVAULT_SECRET_ID:treasury,server
+            microvault:OPENBAO_MICROVAULT_SECRET_ID:treasury,server:platform,yellowcard,africastalking,mobilesasa,mpesa,airtel
 
       - name: Log in to Container Registry
         if: github.event_name != 'pull_request'
