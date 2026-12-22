@@ -1,6 +1,6 @@
 #!/bin/sh
 # Prepares a host for the openbao service, once, as root:
-#   sudo setup-host.sh [dir] [backup-dir]
+#   sudo APP_ROLES="microvault" setup-host.sh [dir] [backup-dir]
 #
 # Creates, readable only by the container's openbao user (uid 100):
 #   seal.key              32-byte static seal key. Copy it offline now:
@@ -14,8 +14,10 @@
 #                         empty the file once the first start has succeeded:
 #                         `: > operator-secret-id`.
 #
-# App secret IDs are separate: generate one per app role with
-# `openssl rand -hex 32` and set it where the compose file asks for it.
+#   <role>-secret-id      one per app role in APP_ROLES (default microvault).
+#                         Mount each into the openbao container and into that
+#                         role's app only. App containers must also run as
+#                         uid 100 to read it.
 #
 # Refuses to run over an existing seal key.
 set -eu
@@ -23,11 +25,21 @@ set -eu
 DIR=${1:-/etc/microvault/openbao}
 BACKUPS=${2:-/var/backups/microvault/openbao}
 OWNER=100:1000
+APP_ROLES=${APP_ROLES:-microvault}
 
 if [ -e "$DIR/seal.key" ]; then
   echo "$DIR/seal.key exists; refusing to replace the seal key." >&2
   exit 1
 fi
+
+for role in $APP_ROLES; do
+  case $role in
+    snapshot | operator | *[!a-z0-9-]*)
+      echo "Invalid app role: $role" >&2
+      exit 1
+      ;;
+  esac
+done
 
 umask 077
 mkdir -p "$DIR/tls" "$DIR/ca" "$BACKUPS"
@@ -35,6 +47,11 @@ mkdir -p "$DIR/tls" "$DIR/ca" "$BACKUPS"
 openssl rand -out "$DIR/seal.key" 32
 openssl rand -hex 32 | tr -d '\n' > "$DIR/snapshot-secret-id"
 openssl rand -hex 32 | tr -d '\n' > "$DIR/operator-secret-id"
+for role in $APP_ROLES; do
+  openssl rand -hex 32 | tr -d '\n' > "$DIR/$role-secret-id"
+  chown "$OWNER" "$DIR/$role-secret-id"
+  chmod 0400 "$DIR/$role-secret-id"
+done
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
   -days 3650 -subj "/CN=Microvault OpenBao CA" \

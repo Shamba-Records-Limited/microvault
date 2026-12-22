@@ -75,6 +75,9 @@ type OpenBaoConfig struct {
 	// OPENBAO_ROLE_ID and OPENBAO_SECRET_ID.
 	RoleID   string
 	SecretID string
+	// SecretIDFile holds the secret ID instead of SecretID, from
+	// OPENBAO_SECRET_ID_FILE.
+	SecretIDFile string
 	// CACertFile is the CA for OpenBao's certificate, from OPENBAO_CA_CERT.
 	CACertFile string
 	// Mount is the Transit mount, from OPENBAO_TRANSIT_MOUNT; default transit.
@@ -84,11 +87,12 @@ type OpenBaoConfig struct {
 // OpenBaoFromEnv reads how to reach OpenBao from the environment.
 func OpenBaoFromEnv() OpenBaoConfig {
 	return OpenBaoConfig{
-		Address:    strings.TrimSpace(os.Getenv("OPENBAO_ADDR")),
-		RoleID:     strings.TrimSpace(os.Getenv("OPENBAO_ROLE_ID")),
-		SecretID:   strings.TrimSpace(os.Getenv("OPENBAO_SECRET_ID")),
-		CACertFile: strings.TrimSpace(os.Getenv("OPENBAO_CA_CERT")),
-		Mount:      strings.TrimSpace(os.Getenv("OPENBAO_TRANSIT_MOUNT")),
+		Address:      strings.TrimSpace(os.Getenv("OPENBAO_ADDR")),
+		RoleID:       strings.TrimSpace(os.Getenv("OPENBAO_ROLE_ID")),
+		SecretID:     strings.TrimSpace(os.Getenv("OPENBAO_SECRET_ID")),
+		SecretIDFile: strings.TrimSpace(os.Getenv("OPENBAO_SECRET_ID_FILE")),
+		CACertFile:   strings.TrimSpace(os.Getenv("OPENBAO_CA_CERT")),
+		Mount:        strings.TrimSpace(os.Getenv("OPENBAO_TRANSIT_MOUNT")),
 	}
 }
 

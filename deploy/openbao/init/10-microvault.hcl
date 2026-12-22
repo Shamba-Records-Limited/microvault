@@ -1,4 +1,5 @@
-# The API server: role ID microvault, secret ID from OPENBAO_MICROVAULT_SECRET_ID.
+# The API server: role ID microvault, secret ID from the host file
+# mounted at /run/secrets/openbao_microvault_secret_id.
 request "microvault-policy" {
   operation = "update"
   path      = "sys/policies/acl/microvault"
@@ -33,8 +34,8 @@ request "microvault-secret-id" {
   data = {
     secret_id = {
       eval_type   = "string"
-      eval_source = "env"
-      env_var     = "OPENBAO_MICROVAULT_SECRET_ID"
+      eval_source = "file"
+      path        = "/run/secrets/openbao_microvault_secret_id"
     }
   }
 }

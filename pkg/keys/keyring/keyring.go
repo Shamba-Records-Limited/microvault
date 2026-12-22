@@ -172,11 +172,12 @@ func loadOpenBao(ctx context.Context, cfg config.OpenBaoConfig, client *openbao.
 	if client == nil {
 		var err error
 		client, err = openbao.New(openbao.Config{
-			Address:    cfg.Address,
-			RoleID:     cfg.RoleID,
-			SecretID:   cfg.SecretID,
-			CACertFile: cfg.CACertFile,
-			Mount:      cfg.Mount,
+			Address:      cfg.Address,
+			RoleID:       cfg.RoleID,
+			SecretID:     cfg.SecretID,
+			SecretIDFile: cfg.SecretIDFile,
+			CACertFile:   cfg.CACertFile,
+			Mount:        cfg.Mount,
 		})
 		if err != nil {
 			return nil, err

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -305,4 +307,30 @@ func TestCurrentToken_CallerCancelDoesNotWaitForLogin(t *testing.T) {
 
 	_, err := c.Sign(ctx, "treasury", 1, []byte("x"))
 	require.Error(t, err)
+}
+
+func TestNewReadsTheSecretIDFile(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+		return p
+	}
+	base := Config{Address: "https://openbao:8200", RoleID: "microvault"}
+
+	cfg := base
+	cfg.SecretIDFile = write("good", "from-file\n")
+	c, err := New(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, "from-file", c.secretID)
+
+	both := cfg
+	both.SecretID = "from-env"
+	empty, missing := base, base
+	empty.SecretIDFile = write("empty", "\n")
+	missing.SecretIDFile = filepath.Join(dir, "missing")
+	for name, bad := range map[string]Config{"both": both, "empty": empty, "missing": missing, "directory": {Address: base.Address, RoleID: "microvault", SecretIDFile: dir}} {
+		_, err := New(bad)
+		assert.Error(t, err, name)
+	}
 }
