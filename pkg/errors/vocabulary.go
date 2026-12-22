@@ -77,6 +77,10 @@ const (
 	// DomainAttestation covers loan records and the providers that attest
 	// their hashes.
 	DomainAttestation = "attestation"
+
+	// DomainKeyService covers signing with keys held outside the process, and
+	// the in-memory signers that stand in for them.
+	DomainKeyService = "key-service"
 )
 
 // Codes are machine-readable failure identifiers, passed to oops.Code. They are
@@ -297,6 +301,17 @@ const (
 	// CodePanicRecovered is a panic caught at a goroutine boundary. Always a
 	// bug, never an expected condition.
 	CodePanicRecovered = "panic_recovered"
+
+	// CodeSignFailed is a signer that could not produce a signature.
+	CodeSignFailed = "sign_failed"
+
+	// CodeBadSignature is a signature that does not verify against its
+	// signer's address. Never added to a transaction.
+	CodeBadSignature = "bad_signature"
+
+	// CodeSigningNotAllowed is a sign request on a key this process may only
+	// read the address of.
+	CodeSigningNotAllowed = "signing_not_allowed"
 )
 
 // Attribute keys are passed to oops .With. Consistency matters more here than
@@ -326,4 +341,5 @@ const (
 	AttrDependency       = "dependency"
 	AttrStatusCode       = "status_code"
 	AttrNotification     = "notification"
+	AttrKeyName          = "key_name"
 )

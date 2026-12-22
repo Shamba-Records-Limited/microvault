@@ -26,7 +26,7 @@ import (
 // Ensurer creates the account on-chain if it is missing.
 // *ussdadapters.UserServiceAdapter satisfies it.
 type Ensurer interface {
-	EnsureOnChainAccount(ctx context.Context, accountIndex int, address string) error
+	EnsureOnChainAccount(ctx context.Context, address string) (string, error)
 }
 
 // Repo is the part of repository.AccountRepository the reconciler uses.
@@ -113,11 +113,11 @@ func (d *Driver) Drive(ctx context.Context, acct *models.Account) {
 		return
 	}
 	now := d.now()
-	err := d.ensurer.EnsureOnChainAccount(ctx, acct.AccountIndex, acct.PublicKey)
+	address, err := d.ensurer.EnsureOnChainAccount(ctx, acct.PublicKey)
 	if err == nil {
 		d.record(ctx, acct, 0, now)
 		d.logger.InfoContext(ctx, "account chain healed",
-			"account_id", acct.ID, "address", acct.PublicKey, "previous_status", acct.ChainStatus)
+			"account_id", acct.ID, "address", address, "previous_address", acct.PublicKey, "previous_status", acct.ChainStatus)
 		return
 	}
 
@@ -166,8 +166,7 @@ func (d *Driver) alertOps(ctx context.Context, subject, message string) {
 }
 
 // permanent reports a failure that retrying the same heal cannot clear: the
-// network refused the envelope itself, or the stored address does not match
-// its index.
+// network refused the envelope itself.
 func permanent(err error) bool {
-	return errors.Is(err, stellar.ErrTransactionRejectedPermanent) || errors.Is(err, account.ErrDerivedAddressMismatch)
+	return errors.Is(err, stellar.ErrTransactionRejectedPermanent)
 }

@@ -19,7 +19,12 @@ import (
 
 type fakeEnsurer struct{ err error }
 
-func (f fakeEnsurer) EnsureOnChainAccount(context.Context, int, string) error { return f.err }
+func (f fakeEnsurer) EnsureOnChainAccount(_ context.Context, address string) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	return address, nil
+}
 
 type check struct {
 	attempts int
@@ -131,7 +136,6 @@ func TestDrive_AlertsOnceWhenReachingTheCap(t *testing.T) {
 func TestDrive_UnfixableFailureGoesStraightToTheCap(t *testing.T) {
 	for _, cause := range []error{
 		oops.Wrap(stellar.ErrTransactionRejectedPermanent),
-		fmt.Errorf("ensure: %w", account.ErrDerivedAddressMismatch),
 	} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			d, repo, alerts := newTestDriver(cause)

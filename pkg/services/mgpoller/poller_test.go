@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/contracts"
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keystest"
 	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/moneygram"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/offramp"
@@ -369,7 +370,7 @@ func newTestPoller(t *testing.T) (*Poller, *mgFakeServer, *fakeFetcher, *fakeRec
 		ServerSigningKey:  srv.serverKP.Address(),
 		NetworkPassphrase: testNetworkPassphrase,
 		USDCIssuer:        "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
-		TreasurySecret:    clientKP.Seed(),
+		Signer:            keystest.Signer(clientKP.Seed()),
 		HTTPClient:        srv.server.Client(),
 		Logger:            slog.Default(),
 	})

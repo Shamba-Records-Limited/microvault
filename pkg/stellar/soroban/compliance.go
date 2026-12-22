@@ -6,10 +6,10 @@ import (
 	"time"
 
 	"github.com/samber/oops"
-	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys"
 )
 
 // complianceErr mirrors adminErr's shape (admin.go) but uses
@@ -23,19 +23,16 @@ func complianceErr(fnName string) oops.OopsErrorBuilder {
 		With(pkgErrors.AttrContractFunction, fnName)
 }
 
-// requireComplianceRole returns a parsed keypair for the compliance role's
-// signing key, or an error if the Service was never given one via
-// WithComplianceRole — a Service used only for treasury/admin operations
-// never needs this key, so failing loudly here (rather than silently
-// falling back to the admin key, which the vault contract would reject
-// anyway since allow_depositor checks the caller against the stored
-// compliance_role, not the owner) is the correct default.
-func (s *service) requireComplianceRole(fnName string) (*keypair.Full, error) {
-	if s.complianceRolePrivateKey == "" {
+// requireComplianceRole returns the compliance role's signer, or an error if
+// the Service was never given one via WithComplianceRole. There is no
+// fallback: the vault checks allow_depositor's caller against its stored
+// compliance_role.
+func (s *service) requireComplianceRole(fnName string) (keys.Signer, error) {
+	if s.compliance == nil {
 		return nil, complianceErr(fnName).Code(pkgErrors.CodeMissingAccount).
 			Errorf("no compliance role key configured — call WithComplianceRole first")
 	}
-	return keypair.MustParseFull(s.complianceRolePrivateKey), nil
+	return s.compliance, nil
 }
 
 // AllowDepositor calls the vault's allow_depositor, signed by the
@@ -45,11 +42,11 @@ func (s *service) requireComplianceRole(fnName string) (*keypair.Full, error) {
 func (s *service) AllowDepositor(ctx context.Context, address string) error {
 	const fnName = "allow_depositor"
 
-	roleKP, err := s.requireComplianceRole(fnName)
+	role, err := s.requireComplianceRole(fnName)
 	if err != nil {
 		return err
 	}
-	callerAddr, _ := addressToScVal(roleKP.Address())
+	callerAddr, _ := addressToScVal(role.Address())
 	depositorAddr, err := addressToScVal(address)
 	if err != nil {
 		return complianceErr(fnName).Code(pkgErrors.CodeInvalidAddress).
@@ -57,7 +54,7 @@ func (s *service) AllowDepositor(ctx context.Context, address string) error {
 			Wrapf(err, "invalid depositor address")
 	}
 
-	txResp, err := s.invokeSigned(ctx, roleKP, fnName, []xdr.ScVal{callerAddr, depositorAddr}, complianceErr(fnName).With(pkgErrors.AttrAddress, address))
+	txResp, err := s.invokeSigned(ctx, role, fnName, []xdr.ScVal{callerAddr, depositorAddr}, complianceErr(fnName).With(pkgErrors.AttrAddress, address))
 	if err != nil {
 		return err
 	}
@@ -71,11 +68,11 @@ func (s *service) AllowDepositor(ctx context.Context, address string) error {
 func (s *service) DisallowDepositor(ctx context.Context, address string) error {
 	const fnName = "disallow_depositor"
 
-	roleKP, err := s.requireComplianceRole(fnName)
+	role, err := s.requireComplianceRole(fnName)
 	if err != nil {
 		return err
 	}
-	callerAddr, _ := addressToScVal(roleKP.Address())
+	callerAddr, _ := addressToScVal(role.Address())
 	depositorAddr, err := addressToScVal(address)
 	if err != nil {
 		return complianceErr(fnName).Code(pkgErrors.CodeInvalidAddress).
@@ -83,7 +80,7 @@ func (s *service) DisallowDepositor(ctx context.Context, address string) error {
 			Wrapf(err, "invalid depositor address")
 	}
 
-	txResp, err := s.invokeSigned(ctx, roleKP, fnName, []xdr.ScVal{callerAddr, depositorAddr}, complianceErr(fnName).With(pkgErrors.AttrAddress, address))
+	txResp, err := s.invokeSigned(ctx, role, fnName, []xdr.ScVal{callerAddr, depositorAddr}, complianceErr(fnName).With(pkgErrors.AttrAddress, address))
 	if err != nil {
 		return err
 	}
@@ -97,11 +94,11 @@ func (s *service) DisallowDepositor(ctx context.Context, address string) error {
 func (s *service) FreezeDepositor(ctx context.Context, address string) error {
 	const fnName = "freeze_depositor"
 
-	roleKP, err := s.requireComplianceRole(fnName)
+	role, err := s.requireComplianceRole(fnName)
 	if err != nil {
 		return err
 	}
-	callerAddr, _ := addressToScVal(roleKP.Address())
+	callerAddr, _ := addressToScVal(role.Address())
 	depositorAddr, err := addressToScVal(address)
 	if err != nil {
 		return complianceErr(fnName).Code(pkgErrors.CodeInvalidAddress).
@@ -109,7 +106,7 @@ func (s *service) FreezeDepositor(ctx context.Context, address string) error {
 			Wrapf(err, "invalid depositor address")
 	}
 
-	txResp, err := s.invokeSigned(ctx, roleKP, fnName, []xdr.ScVal{callerAddr, depositorAddr}, complianceErr(fnName).With(pkgErrors.AttrAddress, address))
+	txResp, err := s.invokeSigned(ctx, role, fnName, []xdr.ScVal{callerAddr, depositorAddr}, complianceErr(fnName).With(pkgErrors.AttrAddress, address))
 	if err != nil {
 		return err
 	}
@@ -123,11 +120,11 @@ func (s *service) FreezeDepositor(ctx context.Context, address string) error {
 func (s *service) ExtendExitDeadline(ctx context.Context, address string, deadline time.Time) error {
 	const fnName = "extend_exit_deadline"
 
-	roleKP, err := s.requireComplianceRole(fnName)
+	role, err := s.requireComplianceRole(fnName)
 	if err != nil {
 		return err
 	}
-	callerAddr, _ := addressToScVal(roleKP.Address())
+	callerAddr, _ := addressToScVal(role.Address())
 	depositorAddr, err := addressToScVal(address)
 	if err != nil {
 		return complianceErr(fnName).Code(pkgErrors.CodeInvalidAddress).
@@ -141,7 +138,7 @@ func (s *service) ExtendExitDeadline(ctx context.Context, address string, deadli
 	}
 
 	args := []xdr.ScVal{callerAddr, depositorAddr, u64ToScVal(uint64(deadline.Unix()))}
-	txResp, err := s.invokeSigned(ctx, roleKP, fnName, args, complianceErr(fnName).With(pkgErrors.AttrAddress, address).With("deadline", deadline))
+	txResp, err := s.invokeSigned(ctx, role, fnName, args, complianceErr(fnName).With(pkgErrors.AttrAddress, address).With("deadline", deadline))
 	if err != nil {
 		return err
 	}

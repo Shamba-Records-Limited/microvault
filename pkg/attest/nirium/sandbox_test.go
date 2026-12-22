@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keystest"
 	"github.com/stellar/go-stellar-sdk/keypair"
 )
 
@@ -23,7 +24,7 @@ func TestSandboxAttest(t *testing.T) {
 		}
 		seed = kp.Seed()
 	}
-	p, err := New(Config{BaseURL: os.Getenv("NIRIUM_AUDIT_URL"), SecretKey: seed})
+	p, err := New(Config{BaseURL: os.Getenv("NIRIUM_AUDIT_URL"), Signer: keystest.Signer(seed)})
 	if err != nil {
 		t.Fatal(err)
 	}

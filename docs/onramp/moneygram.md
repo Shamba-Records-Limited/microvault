@@ -107,11 +107,12 @@ answer different questions.
 
 The **child-account memo** is `stellaranchor.ChildAccountMemo(seed, index)`, a
 sha256 derivation namespaced by the key it is seeded with. It is seeded from
-the **auth wallet** (`MONEYGRAM_AUTH_SECRET`), *not* the treasury. The poller
+the **auth wallet** (key `moneygram-auth`), *not* the treasury. The poller
 seeds it the same way. Seeding the two sides differently puts the deposit in a
 memo space the poller never queries, so the borrower could pay and nothing would
-ever see it. The two are identical by default because both env vars fall back to
-`TREASURY_SECRET_KEY`, which is what made the earlier divergence invisible.
+ever see it. With `KEY_SOURCE=env` the two are identical by default because
+both env vars fall back to `TREASURY_SECRET_KEY`, which is what made the earlier
+divergence invisible.
 
 The **deposit memo** is the loan reference (falling back to the loan ID),
 truncated to MEMO_TEXT's 28 bytes. Every borrower's deposit lands on the one

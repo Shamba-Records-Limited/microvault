@@ -11,6 +11,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/txnbuild"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/config"
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keystest"
 )
 
 const testPassphrase = "Test SDF Network ; September 2015"
@@ -56,11 +57,10 @@ func newChallengeSvc(t *testing.T, store ChallengeStore) (ChallengeService, *key
 		&config.AuthConfig{ChallengeExpiration: 5 * time.Minute},
 		&config.StellarConfig{
 			AdminPublicKey:    admin.Address(),
-			AdminSecretKey:    admin.Seed(),
-			ServerSecretKey:   server.Seed(),
 			NetworkPassphrase: testPassphrase,
 		},
 		store,
+		keystest.Signer(server.Seed()),
 	)
 	if err != nil {
 		t.Fatalf("NewChallengeService: %v", err)
@@ -90,14 +90,15 @@ func signChallenge(t *testing.T, txB64 string, kp *keypair.Full) string {
 	return out
 }
 
-func TestNewChallengeService_InvalidSecret(t *testing.T) {
+func TestNewChallengeService_NoServerKey(t *testing.T) {
 	_, err := NewChallengeService(
 		&config.AuthConfig{},
-		&config.StellarConfig{ServerSecretKey: "not-a-secret"},
+		&config.StellarConfig{},
 		newMemStore(),
+		nil,
 	)
 	if err == nil {
-		t.Error("expected error for invalid server secret")
+		t.Error("expected error without a server signing key")
 	}
 }
 
@@ -107,10 +108,10 @@ func TestNewChallengeService_RejectsSharedKey(t *testing.T) {
 		&config.AuthConfig{},
 		&config.StellarConfig{
 			AdminPublicKey:    kp.Address(),
-			ServerSecretKey:   kp.Seed(),
 			NetworkPassphrase: testPassphrase,
 		},
 		newMemStore(),
+		keystest.Signer(kp.Seed()),
 	)
 	if err == nil {
 		t.Error("expected error when the signing key is the admin key")

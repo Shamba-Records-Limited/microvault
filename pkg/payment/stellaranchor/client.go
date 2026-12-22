@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys"
 )
 
 // Config bundles the SEP-1 derived values plus the custodial treasury secret
@@ -14,13 +16,13 @@ import (
 // here — surfacing rotation as an explicit re-Validate at boot rather than
 // silent runtime drift.
 type Config struct {
-	HomeDomain        string // e.g. "stellar.moneygram.com"
-	WebAuthEndpoint   string // SEP-1 WEB_AUTH_ENDPOINT
-	TransferServerURL string // SEP-1 TRANSFER_SERVER_SEP0024
-	ServerSigningKey  string // SEP-1 SIGNING_KEY
-	NetworkPassphrase string // SEP-1 NETWORK_PASSPHRASE
-	USDCIssuer        string // expected USDC issuer (validated against TOML upstream)
-	TreasurySecret    string // S... seed of the custodial treasury account
+	HomeDomain        string      // e.g. "stellar.moneygram.com"
+	WebAuthEndpoint   string      // SEP-1 WEB_AUTH_ENDPOINT
+	TransferServerURL string      // SEP-1 TRANSFER_SERVER_SEP0024
+	ServerSigningKey  string      // SEP-1 SIGNING_KEY
+	NetworkPassphrase string      // SEP-1 NETWORK_PASSPHRASE
+	USDCIssuer        string      // expected USDC issuer (validated against TOML upstream)
+	Signer            keys.Signer // the custodial account's key
 
 	HTTPClient *http.Client
 	Logger     *slog.Logger
@@ -55,7 +57,7 @@ func New(cfg Config) (*Client, error) {
 		ServerSigningKey:  cfg.ServerSigningKey,
 		NetworkPassphrase: cfg.NetworkPassphrase,
 		HomeDomain:        cfg.HomeDomain,
-		TreasurySecret:    cfg.TreasurySecret,
+		Signer:            cfg.Signer,
 	}, cfg.HTTPClient, cfg.Logger)
 	if err != nil {
 		return nil, err

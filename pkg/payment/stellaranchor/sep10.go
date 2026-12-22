@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys"
 	"github.com/Shamba-Records-Limited/microvault/pkg/telemetry"
 
 	"github.com/samber/oops"
-	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/txnbuild"
 
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
@@ -34,10 +34,9 @@ type AuthConfig struct {
 	HomeDomain        string // e.g. "stellar.moneygram.com"
 	WebAuthDomain     string // typically equal to HomeDomain unless MG runs the auth server on a different host
 
-	// TreasurySecret is the S... seed of the custodial treasury account.
-	// Held in memory only — never logged. The corresponding G... address
-	// becomes the SEP-10 `account` parameter.
-	TreasurySecret string
+	// Signer is the custodial account's key. Its G... address becomes the
+	// SEP-10 `account` parameter, and it co-signs the challenge.
+	Signer keys.Signer
 
 	// FallbackTokenTTL is used when the issued JWT has no `exp` claim.
 	// Defaults to 23h to stay safely under MG's typical 24h validity.
@@ -53,7 +52,7 @@ type AuthConfig struct {
 // user int64 memo).
 type AuthClient struct {
 	cfg        AuthConfig
-	treasury   *keypair.Full
+	treasury   keys.Signer
 	httpClient *http.Client
 	logger     *slog.Logger
 }
@@ -79,17 +78,8 @@ func NewAuthClient(cfg AuthConfig, httpClient *http.Client, logger *slog.Logger)
 		return nil, missingCfg("NetworkPassphrase")
 	case cfg.HomeDomain == "":
 		return nil, missingCfg("HomeDomain")
-	case cfg.TreasurySecret == "":
-		return nil, missingCfg("TreasurySecret")
-	}
-
-	kp, err := keypair.ParseFull(cfg.TreasurySecret)
-	if err != nil {
-		// The secret itself is never an attribute.
-		return nil, authErr().
-			Code(pkgErrors.CodeInvalidAddress).
-			With("setting", "TreasurySecret").
-			Wrapf(ErrInvalidConfig, "treasury secret is not a valid Stellar key")
+	case cfg.Signer == nil:
+		return nil, missingCfg("Signer")
 	}
 
 	if cfg.FallbackTokenTTL <= 0 {
@@ -108,11 +98,11 @@ func NewAuthClient(cfg AuthConfig, httpClient *http.Client, logger *slog.Logger)
 		logger = slog.Default()
 	}
 
-	return &AuthClient{cfg: cfg, treasury: kp, httpClient: httpClient, logger: logger}, nil
+	return &AuthClient{cfg: cfg, treasury: cfg.Signer, httpClient: httpClient, logger: logger}, nil
 }
 
-// TreasuryAddress returns the custodial G... account ID derived from the
-// configured treasury secret. Useful for diagnostics and Stellar payments.
+// TreasuryAddress returns the custodial G... account ID of the configured
+// signer. Useful for diagnostics and Stellar payments.
 func (c *AuthClient) TreasuryAddress() string {
 	return c.treasury.Address()
 }
@@ -139,7 +129,7 @@ func (c *AuthClient) Authenticate(ctx context.Context, childMemo int64) (AuthRes
 		return AuthResult{}, err
 	}
 
-	signed, err := c.coSignChallenge(challenge)
+	signed, err := c.coSignChallenge(ctx, challenge)
 	if err != nil {
 		return AuthResult{}, err
 	}
@@ -208,7 +198,7 @@ func (c *AuthClient) fetchChallenge(ctx context.Context, memo int64) (string, er
 // coSignChallenge validates the server's signature + transaction shape via
 // the SDK's ReadChallengeTx, then adds our treasury signature and returns
 // the doubly-signed XDR.
-func (c *AuthClient) coSignChallenge(challengeXDR string) (string, error) {
+func (c *AuthClient) coSignChallenge(ctx context.Context, challengeXDR string) (string, error) {
 	tx, _, _, _, err := txnbuild.ReadChallengeTx(
 		challengeXDR,
 		c.cfg.ServerSigningKey,
@@ -221,7 +211,7 @@ func (c *AuthClient) coSignChallenge(challengeXDR string) (string, error) {
 			Wrapf(err, "SEP-10 challenge failed validation")
 	}
 
-	signed, err := tx.Sign(c.cfg.NetworkPassphrase, c.treasury)
+	signed, err := keys.SignTx(ctx, tx, c.cfg.NetworkPassphrase, c.treasury)
 	if err != nil {
 		return "", authErr().Code(pkgErrors.CodeBuildFailed).
 			Wrapf(err, "could not co-sign the SEP-10 challenge")

@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/samber/oops"
-	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
@@ -32,9 +31,7 @@ func (s *service) callView(ctx context.Context, fnName string, args []xdr.ScVal)
 			Wrapf(err, "could not build contract invocation")
 	}
 
-	adminKP := keypair.MustParseFull(s.adminPrivateKey)
-
-	simResp, err := s.simulateContractCall(ctx, adminKP.Address(), op)
+	simResp, err := s.simulateContractCall(ctx, s.treasury.Address(), op)
 	if err != nil {
 		return xdr.ScVal{}, errb.Code(pkgErrors.CodeSimulationFailed).
 			Wrapf(err, "contract simulation could not be performed")

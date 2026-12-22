@@ -18,10 +18,10 @@ import (
 	"time"
 
 	"github.com/samber/oops"
-	"github.com/stellar/go-stellar-sdk/keypair"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/attest"
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys"
 )
 
 // ProviderName is the name the provider is selected and recorded under.
@@ -44,10 +44,10 @@ type Config struct {
 	// BaseURL is the Nirium node. Empty uses TestnetNodeURL, which is only
 	// allowed off mainnet.
 	BaseURL string
-	// SecretKey is the record key's Stellar secret seed (S...). Use a key that
-	// does nothing else: never the treasury, admin, compliance or a borrower
-	// key. It holds no funds and needs no account on chain.
-	SecretKey string
+	// Signer is the record key. Use a key that does nothing else: never the
+	// treasury, compliance or a borrower key. It holds no funds and needs no
+	// account on chain.
+	Signer keys.Signer
 	// Mainnet is true when the platform runs on the public network.
 	Mainnet bool
 	// AllowMainnet must be set to attest on mainnet.
@@ -59,7 +59,7 @@ type Config struct {
 // Attester satisfies attest.Attester through a Nirium node.
 type Attester struct {
 	baseURL string
-	kp      *keypair.Full
+	signer  keys.Signer
 	client  *http.Client
 	now     func() time.Time
 }
@@ -82,16 +82,15 @@ func New(cfg Config) (*Attester, error) {
 		return nil, niriumErr("new").Code(pkgErrors.CodeInvalidConfig).
 			Errorf("NIRIUM_AUDIT_URL must use https")
 	}
-	kp, err := keypair.ParseFull(strings.TrimSpace(cfg.SecretKey))
-	if err != nil {
+	if cfg.Signer == nil {
 		return nil, niriumErr("new").Code(pkgErrors.CodeInvalidConfig).
-			Errorf("NIRIUM_RECORD_SECRET_KEY is not a Stellar secret seed")
+			Errorf("no Nirium record key configured")
 	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: defaultTimeout}
 	}
-	return &Attester{baseURL: base, kp: kp, client: client, now: time.Now}, nil
+	return &Attester{baseURL: base, signer: cfg.Signer, client: client, now: time.Now}, nil
 }
 
 // Name is the provider name.
@@ -99,7 +98,7 @@ func (p *Attester) Name() string { return ProviderName }
 
 // Signer returns the record key's public address, for publishing next to the
 // product so borrowers and lenders know which key to trust.
-func (p *Attester) Signer() string { return p.kp.Address() }
+func (p *Attester) Signer() string { return p.signer.Address() }
 
 type agentBlock struct {
 	ID        string `json:"id"`
@@ -126,16 +125,16 @@ func (p *Attester) Attest(ctx context.Context, rec attest.Record) (attest.Attest
 		return attest.Attestation{}, err
 	}
 
-	sig, err := p.kp.Sign([]byte(statementLabel + rec.SHA256))
+	sig, err := keys.SignVerified(ctx, p.signer, []byte(statementLabel+rec.SHA256))
 	if err != nil {
-		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeEncodeFailed).Wrapf(err, "sign record hash")
+		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeSignFailed).Wrapf(err, "sign record hash")
 	}
 	body, err := json.Marshal(logRequest{
 		Hash: rec.SHA256,
 		Tag:  rec.Tag,
 		Agent: agentBlock{
 			ID:        agentID,
-			Key:       p.kp.Address(),
+			Key:       p.signer.Address(),
 			Signature: base64.StdEncoding.EncodeToString(sig),
 		},
 	})
@@ -171,7 +170,7 @@ func (p *Attester) Attest(ctx context.Context, rec attest.Record) (attest.Attest
 		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeIncompleteResponse).Errorf("audit/log returned no cid")
 	}
 	// The node must confirm our key, or the receipt doesn't say who signed.
-	if out.AttestedBy != p.kp.Address() {
+	if out.AttestedBy != p.signer.Address() {
 		return attest.Attestation{}, niriumErr(op).Code(pkgErrors.CodeIncompleteResponse).
 			With("attested_by", out.AttestedBy).
 			Errorf("audit/log did not confirm the record key's signature")
@@ -179,7 +178,7 @@ func (p *Attester) Attest(ctx context.Context, rec attest.Record) (attest.Attest
 	return attest.Attestation{
 		Provider:   ProviderName,
 		CID:        out.CID,
-		Signer:     p.kp.Address(),
+		Signer:     p.signer.Address(),
 		AttestedAt: p.now().UTC(),
 	}, nil
 }

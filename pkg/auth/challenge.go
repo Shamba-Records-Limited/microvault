@@ -12,6 +12,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/config"
+	"github.com/Shamba-Records-Limited/microvault/pkg/keys"
 
 	"github.com/samber/oops"
 
@@ -50,19 +51,16 @@ type challengeService struct {
 	authConfig    *config.AuthConfig
 	stellarConfig *config.StellarConfig
 	store         ChallengeStore
-	serverKP      *keypair.Full
+	server        keys.Signer
 }
 
-// NewChallengeService creates a new ChallengeService with the provided configuration.
-// Challenges are signed with StellarConfig.ServerSecretKey, which must differ from the
-// admin key it authenticates. Returns an error if that key is not a valid Stellar private key.
-func NewChallengeService(authConfig *config.AuthConfig, stellarConfig *config.StellarConfig, store ChallengeStore) (ChallengeService, error) {
-	serverKP, err := keypair.ParseFull(stellarConfig.ServerSecretKey)
-	if err != nil {
-		return nil, challengeErr("new").Code(pkgErrors.CodeInvalidAddress).Wrapf(err, "server secret is not a valid Stellar key")
+// NewChallengeService creates a new ChallengeService. Challenges are signed by
+// server, which must differ from the admin key it authenticates.
+func NewChallengeService(authConfig *config.AuthConfig, stellarConfig *config.StellarConfig, store ChallengeStore, server keys.Signer) (ChallengeService, error) {
+	if server == nil {
+		return nil, challengeErr("new").Code(pkgErrors.CodeMissingDependency).Errorf("no server signing key")
 	}
-
-	if serverKP.Address() == stellarConfig.AdminPublicKey {
+	if server.Address() == stellarConfig.AdminPublicKey {
 		return nil, challengeErr("new").Code(pkgErrors.CodePermissionDenied).
 			Errorf("server signing key must differ from the admin key")
 	}
@@ -71,7 +69,7 @@ func NewChallengeService(authConfig *config.AuthConfig, stellarConfig *config.St
 		authConfig:    authConfig,
 		stellarConfig: stellarConfig,
 		store:         store,
-		serverKP:      serverKP,
+		server:        server,
 	}, nil
 }
 
@@ -87,7 +85,7 @@ func (s *challengeService) GenerateChallengeFor(ctx context.Context, account str
 	if _, err := keypair.ParseAddress(account); err != nil {
 		return nil, challengeErr("generate").Code(pkgErrors.CodeInvalidAddress).Wrapf(err, "account is not a valid Stellar address")
 	}
-	if account == s.serverKP.Address() {
+	if account == s.server.Address() {
 		return nil, challengeErr("generate").Code(pkgErrors.CodePermissionDenied).Errorf("the server key cannot authenticate")
 	}
 	nonce := make([]byte, 32)
@@ -113,7 +111,7 @@ func (s *challengeService) GenerateChallengeFor(ctx context.Context, account str
 	tx, err := txnbuild.NewTransaction(
 		txnbuild.TransactionParams{
 			SourceAccount: &txnbuild.SimpleAccount{
-				AccountID: s.serverKP.Address(),
+				AccountID: s.server.Address(),
 				Sequence:  0,
 			},
 			IncrementSequenceNum: false,
@@ -138,7 +136,7 @@ func (s *challengeService) GenerateChallengeFor(ctx context.Context, account str
 		return nil, challengeErr("generate").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not build the challenge transaction")
 	}
 
-	tx, err = tx.Sign(s.stellarConfig.NetworkPassphrase, s.serverKP)
+	tx, err = keys.SignTx(ctx, tx, s.stellarConfig.NetworkPassphrase, s.server)
 	if err != nil {
 		return nil, challengeErr("generate").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not sign the challenge")
 	}
@@ -243,11 +241,16 @@ func (s *challengeService) VerifySignedChallengeFor(ctx context.Context, challen
 		return "", challengeErr("verify").Code(pkgErrors.CodeInvalidAddress).Wrapf(err, "challenge account is not a valid Stellar key")
 	}
 
+	serverKP, err := keypair.ParseAddress(s.server.Address())
+	if err != nil {
+		return "", challengeErr("verify").Code(pkgErrors.CodeInvalidAddress).Wrapf(err, "server address is not a valid Stellar key")
+	}
+
 	signatures := envelope.Signatures()
 	adminSigned := false
 
 	for _, sig := range signatures {
-		if s.serverKP.Verify(signedHash[:], sig.Signature) == nil {
+		if serverKP.Verify(signedHash[:], sig.Signature) == nil {
 			continue
 		}
 		if adminKP.Verify(signedHash[:], sig.Signature) == nil {

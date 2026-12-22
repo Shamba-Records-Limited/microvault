@@ -57,6 +57,9 @@ type Service interface {
 
 	// UpdateChainStatus records the account's on-chain lifecycle state.
 	UpdateChainStatus(ctx context.Context, id string, chainStatus string) error
+	// ReplaceUncreatedAddress moves an account that is not on-chain to a new
+	// address, keeping its index, and marks it pending.
+	ReplaceUncreatedAddress(ctx context.Context, oldAddress, newAddress string) error
 }
 
 // service implements the Service interface
@@ -303,6 +306,17 @@ func (s *service) UpdateStatus(ctx context.Context, id string, req UpdateAccount
 // network. Unlike UpdateStatus this does not read the row first: callers are
 // background reconcilers reporting an observation, and a stale read-modify-write
 // could clobber a concurrent one.
+func (s *service) ReplaceUncreatedAddress(ctx context.Context, oldAddress, newAddress string) error {
+	err := s.repo.ReplaceUncreatedAddress(ctx, oldAddress, newAddress)
+	switch {
+	case errors.Is(err, repository.ErrAccountNotFound):
+		return ErrAccountNotFound
+	case errors.Is(err, repository.ErrAccountChainConflict):
+		return ErrChainStatusConflict
+	}
+	return err
+}
+
 func (s *service) UpdateChainStatus(ctx context.Context, id string, chainStatus string) error {
 	if !validChainStatuses[chainStatus] {
 		return ErrInvalidStatus
