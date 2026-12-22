@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -130,5 +131,19 @@ func TestChipperCollects(t *testing.T) {
 	p.RepaymentRail = RepaymentRailOperator
 	if p.ChipperCollects("MPESA") {
 		t.Error("the operator rail leaves every network to its operator")
+	}
+}
+
+func TestPaymentProvidersCoversEnabledProviders(t *testing.T) {
+	all := PaymentsConfig{
+		MoneyGram:  MoneyGramConfig{HomeDomain: "mg.example"},
+		YellowCard: YellowCardConfig{PublicKey: "p", SecretKey: "s"},
+		Fonbnk:     FonbnkConfig{ClientID: "i", ClientSecret: "s"},
+		Chipper:    ChipperConfig{APIKey: "k"},
+		Mpesa:      MpesaConfig{ConsumerKey: "k", ConsumerSecret: "s"},
+		Airtel:     AirtelConfig{ClientID: "i", ClientSecret: "s"},
+	}
+	if got, want := all.EnabledProviders(), PaymentProviders(); !slices.Equal(got, want) {
+		t.Errorf("EnabledProviders() = %v, PaymentProviders() = %v", got, want)
 	}
 }

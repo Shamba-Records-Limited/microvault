@@ -81,16 +81,21 @@ type OpenBaoConfig struct {
 	Mount string
 }
 
+// OpenBaoFromEnv reads how to reach OpenBao from the environment.
+func OpenBaoFromEnv() OpenBaoConfig {
+	return OpenBaoConfig{
+		Address:    strings.TrimSpace(os.Getenv("OPENBAO_ADDR")),
+		RoleID:     strings.TrimSpace(os.Getenv("OPENBAO_ROLE_ID")),
+		SecretID:   strings.TrimSpace(os.Getenv("OPENBAO_SECRET_ID")),
+		CACertFile: strings.TrimSpace(os.Getenv("OPENBAO_CA_CERT")),
+		Mount:      strings.TrimSpace(os.Getenv("OPENBAO_TRANSIT_MOUNT")),
+	}
+}
+
 func loadKeysConfig() (KeysConfig, error) {
 	cfg := KeysConfig{
-		Source: strings.ToLower(strings.TrimSpace(os.Getenv("KEY_SOURCE"))),
-		OpenBao: OpenBaoConfig{
-			Address:    strings.TrimSpace(os.Getenv("OPENBAO_ADDR")),
-			RoleID:     strings.TrimSpace(os.Getenv("OPENBAO_ROLE_ID")),
-			SecretID:   strings.TrimSpace(os.Getenv("OPENBAO_SECRET_ID")),
-			CACertFile: strings.TrimSpace(os.Getenv("OPENBAO_CA_CERT")),
-			Mount:      strings.TrimSpace(os.Getenv("OPENBAO_TRANSIT_MOUNT")),
-		},
+		Source:  strings.ToLower(strings.TrimSpace(os.Getenv("KEY_SOURCE"))),
+		OpenBao: OpenBaoFromEnv(),
 	}
 	switch cfg.Source {
 	case "", KeySourceEnv:
@@ -326,6 +331,14 @@ type YellowCardConfig struct {
 
 // Enabled reports whether YellowCard credentials are set.
 func (c YellowCardConfig) Enabled() bool { return c.PublicKey != "" && c.SecretKey != "" }
+
+// Validate requires the API key pair, which also verifies YellowCard webhooks.
+func (c YellowCardConfig) Validate() error {
+	if !c.Enabled() {
+		return errors.New("YELLOW_CARD_PUBLIC_KEY and YELLOW_CARD_SECRET_KEY are required")
+	}
+	return nil
+}
 
 // FonbnkConfig holds all Fonbnk-related configuration
 type FonbnkConfig struct {
@@ -774,9 +787,22 @@ type AuthConfig struct {
 	PINLockoutDuration  time.Duration // from PIN_LOCKOUT_SECONDS (default 900 = 15min)
 }
 
+// Validate requires the JWT signing secret.
+func (c AuthConfig) Validate() error {
+	if c.JWTSecret == "" {
+		return errors.New("JWT_SECRET is required")
+	}
+	return nil
+}
+
 // New loads and returns a new Config struct populated from environment variables.
 func New() (*Config, error) {
-	// Load all variables from environment
+	return NewWith(os.Getenv)
+}
+
+// NewWith is New with application secrets read through getenv; every other
+// variable still comes from the environment.
+func NewWith(getenv func(string) string) (*Config, error) {
 	serverEnvironment := os.Getenv("SERVER_ENVIRONMENT")
 	serverHost := os.Getenv("SERVER_HOST")
 	coreServerPort := os.Getenv("CORE_SERVER_PORT")
@@ -796,13 +822,13 @@ func New() (*Config, error) {
 
 	stellarRpcURL := os.Getenv("STELLAR_RPC_URL")
 
-	ycPublicKey := os.Getenv("YELLOW_CARD_PUBLIC_KEY")
-	ycSecretKey := os.Getenv("YELLOW_CARD_SECRET_KEY")
+	ycPublicKey := getenv("YELLOW_CARD_PUBLIC_KEY")
+	ycSecretKey := getenv("YELLOW_CARD_SECRET_KEY")
 	ycBusinessID := os.Getenv("YELLOW_CARD_BUSINESS_ID")
 	ycBusinessName := os.Getenv("YELLOW_CARD_BUSINESS_NAME")
 
 	fonbnkClientID := os.Getenv("FONBNK_CLIENT_ID")
-	fonbnkClientSecret := os.Getenv("FONBNK_CLIENT_SECRET")
+	fonbnkClientSecret := getenv("FONBNK_CLIENT_SECRET")
 
 	// MoneyGram is the default cash-pickup anchor — always wired.
 	mgHomeDomain := os.Getenv("MONEYGRAM_HOME_DOMAIN")
@@ -810,7 +836,7 @@ func New() (*Config, error) {
 	mgUSDCIssuer := os.Getenv("MONEYGRAM_USDC_ISSUER")
 	mgTransferServerURL := os.Getenv("MONEYGRAM_TRANSFER_SERVER_URL")
 	mgClientID := os.Getenv("MONEYGRAM_CLIENT_ID")
-	mgClientSecret := os.Getenv("MONEYGRAM_CLIENT_SECRET")
+	mgClientSecret := getenv("MONEYGRAM_CLIENT_SECRET")
 	mgPollInterval, err := envSeconds("MONEYGRAM_POLL_INTERVAL")
 	if err != nil {
 		return nil, err
@@ -853,8 +879,8 @@ func New() (*Config, error) {
 		return nil, err
 	}
 
-	mpesaConsumerKey := os.Getenv("MPESA_CONSUMER_KEY")
-	mpesaConsumerSecret := os.Getenv("MPESA_CONSUMER_SECRET")
+	mpesaConsumerKey := getenv("MPESA_CONSUMER_KEY")
+	mpesaConsumerSecret := getenv("MPESA_CONSUMER_SECRET")
 	mpesaCollectionShortcode, err := envPositiveInt("MPESA_COLLECTION_SHORTCODE")
 	if err != nil {
 		return nil, err
@@ -863,11 +889,11 @@ func New() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	mpesaPasskey := os.Getenv("MPESA_PASSKEY")
+	mpesaPasskey := getenv("MPESA_PASSKEY")
 	mpesaInitiatorName := os.Getenv("MPESA_INITIATOR_NAME")
-	mpesaInitiatorPassword := os.Getenv("MPESA_INITIATOR_PASSWORD")
+	mpesaInitiatorPassword := getenv("MPESA_INITIATOR_PASSWORD")
 	mpesaCallbackBaseURL := os.Getenv("MPESA_CALLBACK_BASE_URL")
-	mpesaCallbackSlug := os.Getenv("MPESA_CALLBACK_SLUG")
+	mpesaCallbackSlug := getenv("MPESA_CALLBACK_SLUG")
 	mpesaAllowedCIDRs := splitEnv("MPESA_CALLBACK_ALLOWED_CIDRS", ",")
 	mpesaSTKPollInterval, err := envSeconds("MPESA_STK_POLL_INTERVAL")
 	if err != nil {
@@ -1013,7 +1039,7 @@ func New() (*Config, error) {
 	mgFundsSecret := os.Getenv("MONEYGRAM_FUNDS_SECRET")
 
 	mobileUsername := os.Getenv("AT_USERNAME")
-	mobileAPIKey := os.Getenv("AT_API_KEY")
+	mobileAPIKey := getenv("AT_API_KEY")
 	ussdDialString := os.Getenv("USSD_DIAL_STRING")
 
 	treasurySecretKey := os.Getenv("TREASURY_SECRET_KEY")
@@ -1027,7 +1053,7 @@ func New() (*Config, error) {
 		return nil, err
 	}
 	serverSecretKey := os.Getenv("SERVER_SECRET_KEY")
-	jwtSecret := os.Getenv("JWT_SECRET")
+	jwtSecret := getenv("JWT_SECRET")
 	usdcIssuer := os.Getenv("USDC_ISSUER")
 	contractID := os.Getenv("CONTRACT_ID")
 
@@ -1099,12 +1125,9 @@ func New() (*Config, error) {
 		"REDIS_HOST":                redisHost,
 		"REDIS_PORT":                redisPort,
 		"STELLAR_RPC_URL":           stellarRpcURL,
-		"YELLOW_CARD_PUBLIC_KEY":    ycPublicKey,
-		"YELLOW_CARD_SECRET_KEY":    ycSecretKey,
 		"YELLOW_CARD_BUSINESS_ID":   ycBusinessID,
 		"YELLOW_CARD_BUSINESS_NAME": ycBusinessName,
 		"ADMIN_PUBLIC_KEY":          adminPublicKey,
-		"JWT_SECRET":                jwtSecret,
 		"USDC_ISSUER":               usdcIssuer,
 		"CONTRACT_ID":               contractID,
 		"USSD_DIAL_STRING":          ussdDialString,
@@ -1302,8 +1325,8 @@ func New() (*Config, error) {
 		}
 	}
 
-	ellipticAPIKey := os.Getenv("ELLIPTIC_API_KEY")
-	ellipticAPISecret := os.Getenv("ELLIPTIC_API_SECRET")
+	ellipticAPIKey := getenv("ELLIPTIC_API_KEY")
+	ellipticAPISecret := getenv("ELLIPTIC_API_SECRET")
 	ellipticBaseURL := os.Getenv("ELLIPTIC_BASE_URL")
 	screeningValidity, err := envSeconds("COMPLIANCE_SCREENING_VALIDITY")
 	if err != nil {
@@ -1327,13 +1350,13 @@ func New() (*Config, error) {
 		return nil, err
 	}
 	screening := ComplianceConfig{
-		MerkleAPIKey:        os.Getenv("MERKLE_API_KEY"),
+		MerkleAPIKey:        getenv("MERKLE_API_KEY"),
 		MerkleBaseURL:       os.Getenv("MERKLE_BASE_URL"),
-		MerkleWebhookSecret: os.Getenv("MERKLE_WEBHOOK_SECRET"),
-		DiditAPIKey:         os.Getenv("DIDIT_API_KEY"),
+		MerkleWebhookSecret: getenv("MERKLE_WEBHOOK_SECRET"),
+		DiditAPIKey:         getenv("DIDIT_API_KEY"),
 		DiditBaseURL:        os.Getenv("DIDIT_BASE_URL"),
 		DiditKYBWorkflowID:  os.Getenv("DIDIT_KYB_WORKFLOW_ID"),
-		DiditWebhookSecret:  os.Getenv("DIDIT_WEBHOOK_SECRET"),
+		DiditWebhookSecret:  getenv("DIDIT_WEBHOOK_SECRET"),
 	}
 	for _, f := range []struct {
 		key    string
@@ -1391,7 +1414,7 @@ func New() (*Config, error) {
 			TrustedProxyCIDRs: splitEnv("TRUSTED_PROXY_CIDRS", ","),
 		},
 		Shortener: ShortenerConfig{
-			APIKey:             os.Getenv("DUB_API_KEY"),
+			APIKey:             getenv("DUB_API_KEY"),
 			BaseURL:            strings.TrimRight(os.Getenv("DUB_API_URL"), "/"),
 			Domain:             os.Getenv("DUB_DOMAIN"),
 			PreviewTitle:       os.Getenv("DUB_PREVIEW_TITLE"),
@@ -1459,20 +1482,20 @@ func New() (*Config, error) {
 				DisbursementBalanceFloorKES: mpesaDisbursementFloor,
 
 				HakikishaUsername:   os.Getenv("MPESA_HAKIKISHA_USERNAME"),
-				HakikishaPassword:   os.Getenv("MPESA_HAKIKISHA_PASSWORD"),
-				HakikishaSigningKey: os.Getenv("MPESA_HAKIKISHA_SIGNING_KEY"),
+				HakikishaPassword:   getenv("MPESA_HAKIKISHA_PASSWORD"),
+				HakikishaSigningKey: getenv("MPESA_HAKIKISHA_SIGNING_KEY"),
 			},
 			Airtel: AirtelConfig{
 				ClientID:             os.Getenv("AIRTEL_CLIENT_ID"),
-				ClientSecret:         os.Getenv("AIRTEL_CLIENT_SECRET"),
+				ClientSecret:         getenv("AIRTEL_CLIENT_SECRET"),
 				EnableSwitch:         airtelSwitch,
 				Environment:          airtelEnvironment,
 				Country:              airtelCountry,
 				Currency:             airtelCurrency,
 				SigningEnabled:       os.Getenv("AIRTEL_SIGNING_ENABLED") == "true",
-				CallbackHMACKey:      os.Getenv("AIRTEL_CALLBACK_HMAC_KEY"),
+				CallbackHMACKey:      getenv("AIRTEL_CALLBACK_HMAC_KEY"),
 				CallbackBaseURL:      os.Getenv("AIRTEL_CALLBACK_BASE_URL"),
-				CallbackSlug:         os.Getenv("AIRTEL_CALLBACK_SLUG"),
+				CallbackSlug:         getenv("AIRTEL_CALLBACK_SLUG"),
 				CallbackAllowedCIDRs: splitEnv("AIRTEL_CALLBACK_ALLOWED_CIDRS", ","),
 				EnquiryDelay:         firstNonZeroDuration(airtelEnquiryDelay, EnquiryDelayFloor),
 				PollInterval:         firstNonZeroDuration(airtelPollInterval, time.Minute),
@@ -1493,12 +1516,12 @@ func New() (*Config, error) {
 				ClientID:      fonbnkClientID,
 				ClientSecret:  fonbnkClientSecret,
 				BaseURL:       fonbnkBaseURL,
-				WebhookSecret: os.Getenv("FONBNK_WEBHOOK_SECRET"),
+				WebhookSecret: getenv("FONBNK_WEBHOOK_SECRET"),
 			},
 			Chipper: ChipperConfig{
-				APIKey:               os.Getenv("CHIPPER_API_KEY"),
+				APIKey:               getenv("CHIPPER_API_KEY"),
 				BaseURL:              firstNonEmpty(os.Getenv("CHIPPER_BASE_URL"), chipper.SandboxBaseURL),
-				WebhookSecret:        os.Getenv("CHIPPER_WEBHOOK_SECRET"),
+				WebhookSecret:        getenv("CHIPPER_WEBHOOK_SECRET"),
 				DepositAddress:       os.Getenv("CHIPPER_DEPOSIT_ADDRESS"),
 				DepositMemo:          os.Getenv("CHIPPER_DEPOSIT_MEMO"),
 				MethodCodes:          chipperMethodCodes,
@@ -1548,18 +1571,18 @@ func New() (*Config, error) {
 				HTTPTimeout: mobileHTTPTimeout,
 			},
 			MobileSasa: MobileSasaConfig{
-				APIToken:      os.Getenv("MOBILESASA_API_TOKEN"),
+				APIToken:      getenv("MOBILESASA_API_TOKEN"),
 				BaseURL:       os.Getenv("MOBILESASA_BASE_URL"),
 				SenderID:      os.Getenv("MOBILESASA_SENDER_ID"),
-				WebhookSecret: os.Getenv("MOBILESASA_WEBHOOK_SECRET"),
+				WebhookSecret: getenv("MOBILESASA_WEBHOOK_SECRET"),
 				CallbackURL:   os.Getenv("MOBILESASA_CALLBACK_URL"),
 				HTTPTimeout:   mobileSasaTimeout,
 			},
 			SMSProvider:       smsProvider,
 			SessionTimeout:    ussdSessionTimeout,
 			USSDDialString:    ussdDialString,
-			USSDCallbackToken: os.Getenv("USSD_CALLBACK_TOKEN"),
-			SMSCallbackToken:  os.Getenv("SMS_CALLBACK_TOKEN"),
+			USSDCallbackToken: getenv("USSD_CALLBACK_TOKEN"),
+			SMSCallbackToken:  getenv("SMS_CALLBACK_TOKEN"),
 			PilotAccessGate:   pilotAccessGate,
 		},
 		Auth: AuthConfig{
@@ -2087,6 +2110,12 @@ const (
 	ProviderMpesa      = "mpesa"
 	ProviderAirtel     = "airtel"
 )
+
+// PaymentProviders lists every payment provider, in the order
+// EnabledProviders reports them.
+func PaymentProviders() []string {
+	return []string{ProviderMoneyGram, ProviderYellowCard, ProviderFonbnk, ProviderChipper, ProviderMpesa, ProviderAirtel}
+}
 
 // EnabledProviders lists the configured payment providers. Anything absent
 // is neither wired by the credit service nor shown in the admin portal.

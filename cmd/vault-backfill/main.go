@@ -14,9 +14,9 @@ import (
 	_ "github.com/joho/godotenv/autoload"
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 
-	"github.com/Shamba-Records-Limited/microvault/pkg/config"
 	"github.com/Shamba-Records-Limited/microvault/pkg/keys/keyring"
 	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
+	"github.com/Shamba-Records-Limited/microvault/pkg/secrets"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/rpc"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/soroban"
@@ -36,10 +36,11 @@ func main() {
 	confirm := flag.Bool("confirm", false, "submit allow_depositor for every address found unallowlisted")
 	flag.Parse()
 
-	cfg, err := config.New()
+	boot, err := secrets.Boot(context.Background(), nil)
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
+	cfg := boot.Config
 
 	rpcClient := cfg.Stellar.NewRpcClient()
 	ctx := context.Background()
@@ -54,7 +55,7 @@ func main() {
 	kr, err := keyring.Load(ctx, cfg, keyring.Request{
 		keyring.Treasury:   keyring.Read,
 		keyring.Compliance: keyring.SignIfPresent,
-	})
+	}, keyring.WithClient(boot.OpenBao))
 	if err != nil {
 		log.Fatalf("Failed to load signing keys: %v", err)
 	}

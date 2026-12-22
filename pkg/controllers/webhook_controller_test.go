@@ -57,3 +57,14 @@ func TestYellowCardWebhook_ISOExecutedAt(t *testing.T) {
 		})
 	}
 }
+
+// With no secret key the signature can't be checked, so every delivery is
+// refused rather than trusted.
+func TestYellowCardWebhook_NoSecretRefuses(t *testing.T) {
+	handler := &chanYellowCardHandler{events: make(chan yellowcard.WebhookEvent, 1)}
+	ctrl := NewWebhookController(handler, "yc-key", "")
+	body := []byte(`{"id":"pay-1","sequenceId":"seq-1","status":"complete","apiKey":"yc-key","event":"SEND.COMPLETE"}`)
+	status := post(t, "/webhooks/yellowcard", ctrl.HandleYellowCardWebhook, body, nil)
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+	assert.Empty(t, handler.events)
+}

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Checks a running openbao service the way an app uses it:
-#   check-deployment.sh <container> <network> <role-id> <secret-id> <key>...
-# The keys must already be imported; the role must be able to sign with each.
+#   check-deployment.sh <container> <network> <role-id> <secret-id> <key>... [-- <kv-path>...]
+# The keys must already be imported and the KV paths written; the role must
+# be able to sign with each key and read each path, and no other path.
 # Creates and changes nothing.
 set -eu
 
@@ -10,8 +11,17 @@ NETWORK=$2
 ROLE=$3
 SECRET=$4
 shift 4
+KEYS=""
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do
+  KEYS="$KEYS $1"
+  shift
+done
+[ $# -gt 0 ] && shift
+KV_PATHS="$*"
 IMAGE=$(docker inspect "$CONTAINER" --format '{{.Config.Image}}')
 CA=$(docker exec "$CONTAINER" cat /openbao/tls/ca.crt)
+# shellcheck disable=SC2086
+set -- $KEYS
 FIRST=$1
 failures=0
 
@@ -50,6 +60,27 @@ check "$ROLE can't delete keys" denied "$LOGIN && bao delete transit/keys/$FIRST
 check "$ROLE can't list keys" denied "$LOGIN && bao list transit/keys"
 check "$ROLE can't read policies" denied "$LOGIN && bao policy read $ROLE"
 check "$ROLE can't take snapshots" denied "$LOGIN && bao operator raft snapshot save /tmp/s.snap"
+ALL_PATHS=$(docker exec "$CONTAINER" put-secrets.sh --paths)
+for p in $ALL_PATHS; do
+  case " $KV_PATHS " in
+    *" $p "*) check "$ROLE reads secret $p" ok "$LOGIN && bao read -format=json secret/data/$p >/dev/null" ;;
+    *) check "$ROLE can't read secret $p" denied "$LOGIN && bao read secret/data/$p >/dev/null" ;;
+  esac
+done
+check "$ROLE can't write secrets" denied "$LOGIN && bao write -f secret/data/check-write"
+check "$ROLE can't list secrets" denied "$LOGIN && bao list secret/metadata"
+if docker exec "$CONTAINER" test -s /run/secrets/openbao_operator_secret_id; then
+  OP_LOGIN='export BAO_ADDR=https://127.0.0.1:8200 BAO_CACERT=/openbao/tls/ca.crt && export BAO_TOKEN=$(bao write -field=token auth/approle/login role_id=microvault-operator secret_id=@/run/secrets/openbao_operator_secret_id)'
+  if ! docker exec "$CONTAINER" sh -c "$OP_LOGIN && bao token lookup" >/dev/null 2>&1; then
+    echo "FAIL: operator can't log in inside the container"
+    failures=$((failures + 1))
+  elif docker exec "$CONTAINER" sh -c "$OP_LOGIN && bao read secret/data/platform" >/dev/null 2>&1; then
+    echo "FAIL: operator can read secret values"
+    failures=$((failures + 1))
+  else
+    echo "pass: operator can't read secret values"
+  fi
+fi
 check "operator refused from the network" denied "bao write auth/approle/login role_id=microvault-operator secret_id=anything"
 check "root token is gone" denied "BAO_TOKEN=root bao token lookup"
 

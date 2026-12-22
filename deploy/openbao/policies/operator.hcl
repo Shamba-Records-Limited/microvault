@@ -1,5 +1,6 @@
-# Import keys, manage policies and app secret IDs, take and restore
-# snapshots. Never sign, export or delete keys.
+# Import keys, write application secrets, manage policies and app secret
+# IDs, take and restore snapshots. Never sign, export or delete keys, and
+# never read secret values back.
 path "transit/wrapping_key" {
   capabilities = ["read"]
 }
@@ -32,4 +33,13 @@ path "sys/storage/raft/snapshot-force" {
 }
 path "sys/audit" {
   capabilities = ["read", "sudo"]
+}
+path "secret/data/*" {
+  capabilities = ["create", "update", "patch"]
+}
+path "secret/metadata/*" {
+  capabilities = ["read", "list"]
+}
+path "sys/mounts/secret" {
+  capabilities = ["read", "create", "update"]
 }

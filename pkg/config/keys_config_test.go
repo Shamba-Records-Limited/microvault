@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -87,4 +88,23 @@ func TestNew_OpenBaoNeedsNoSeeds(t *testing.T) {
 	cfg, err := New()
 	require.NoError(t, err)
 	assert.Equal(t, KeySourceOpenBao, cfg.Keys.Source)
+}
+
+// JWT and YellowCard secrets are checked where they are used, so a process
+// that needs neither boots without them.
+func TestAppSecretsAreValidatedWhereUsed(t *testing.T) {
+	setRequiredEnv(t)
+	for _, k := range []string{"JWT_SECRET", "YELLOW_CARD_PUBLIC_KEY", "YELLOW_CARD_SECRET_KEY"} {
+		t.Setenv(k, "")
+	}
+	cfg, err := New()
+	if err != nil {
+		t.Fatalf("New() = %v", err)
+	}
+	if err := cfg.Auth.Validate(); err == nil || !strings.Contains(err.Error(), "JWT_SECRET") {
+		t.Errorf("Auth.Validate() = %v, want JWT_SECRET error", err)
+	}
+	if err := cfg.Payments.YellowCard.Validate(); err == nil {
+		t.Error("YellowCard.Validate() should fail without keys")
+	}
 }

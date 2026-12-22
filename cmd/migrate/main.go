@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"log/slog"
@@ -9,8 +10,8 @@ import (
 
 	_ "github.com/joho/godotenv/autoload"
 
-	"github.com/Shamba-Records-Limited/microvault/pkg/config"
 	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
+	"github.com/Shamba-Records-Limited/microvault/pkg/secrets"
 	"github.com/Shamba-Records-Limited/microvault/platform/database"
 )
 
@@ -23,10 +24,11 @@ func main() {
 	}
 
 	// Load configuration
-	cfg, err := config.New()
+	boot, err := secrets.Boot(context.Background(), nil)
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
+	cfg := boot.Config
 
 	command := os.Args[1]
 
