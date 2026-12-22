@@ -37,11 +37,12 @@ func Boot(ctx context.Context, req Request) (*Booted, error) {
 	if len(req) > 0 {
 		ob := config.OpenBaoFromEnv()
 		client, err = openbao.New(openbao.Config{
-			Address:    ob.Address,
-			RoleID:     ob.RoleID,
-			SecretID:   ob.SecretID,
-			CACertFile: ob.CACertFile,
-			Mount:      ob.Mount,
+			Address:      ob.Address,
+			RoleID:       ob.RoleID,
+			SecretID:     ob.SecretID,
+			SecretIDFile: ob.SecretIDFile,
+			CACertFile:   ob.CACertFile,
+			Mount:        ob.Mount,
 		})
 		if err != nil {
 			return nil, err

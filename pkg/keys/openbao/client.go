@@ -36,6 +36,9 @@ type Config struct {
 	// RoleID and SecretID are the process's AppRole credentials.
 	RoleID   string
 	SecretID string
+	// SecretIDFile is read once by New in place of SecretID. Setting both is
+	// an error.
+	SecretIDFile string
 	// CACertFile is the CA that signed OpenBao's certificate. Empty uses the
 	// system CAs.
 	CACertFile string
@@ -78,7 +81,18 @@ func New(cfg Config) (*Client, error) {
 	if base.Scheme == "http" && !loopback(base.Hostname()) {
 		return nil, errb.With("host", base.Hostname()).Errorf("OpenBao address must use https unless it is a loopback host")
 	}
-	if cfg.RoleID == "" || cfg.SecretID == "" {
+	secretID := cfg.SecretID
+	if cfg.SecretIDFile != "" {
+		if secretID != "" {
+			return nil, errb.Errorf("set the OpenBao secret ID or its file, not both")
+		}
+		raw, err := os.ReadFile(cfg.SecretIDFile)
+		if err != nil {
+			return nil, errb.Wrapf(err, "could not read OpenBao secret ID file")
+		}
+		secretID = strings.TrimSpace(string(raw))
+	}
+	if cfg.RoleID == "" || secretID == "" {
 		return nil, errb.Errorf("OpenBao role ID and secret ID are required")
 	}
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS13}
@@ -112,7 +126,7 @@ func New(cfg Config) (*Client, error) {
 	return &Client{
 		base:     base,
 		roleID:   cfg.RoleID,
-		secretID: cfg.SecretID,
+		secretID: secretID,
 		mount:    mount,
 		retries:  retries,
 		http:     &http.Client{Timeout: timeout, Transport: transport},

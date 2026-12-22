@@ -2,8 +2,8 @@
 # Starts IMAGE against throwaway host files, imports a random seed for every
 # key named, writes random values to every KV path, then runs
 # check-deployment.sh for each role:
-#   smoke-test.sh <image> <role>:<secret-env>:<key>[,<key>...][:<kv-path>[,<kv-path>...]] ...
-# e.g. smoke-test.sh microvault-openbao microvault:OPENBAO_MICROVAULT_SECRET_ID:treasury,server:platform,yellowcard
+#   smoke-test.sh <image> <role>:<key>[,<key>...][:<kv-path>[,<kv-path>...]] ...
+# e.g. smoke-test.sh microvault-openbao microvault:treasury,server:platform,yellowcard
 # Needs docker and go.
 set -eu
 
@@ -22,6 +22,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+APP_ROLES=""
+for spec in "$@"; do APP_ROLES="$APP_ROLES ${spec%%:*}"; done
+APP_ROLES=${APP_ROLES# }
+
 randhex() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
 mkdir "$WORK/ctx"
@@ -31,36 +35,31 @@ FROM $IMAGE
 USER root
 COPY setup-host.sh /tmp/setup-host.sh
 RUN apk add --no-cache openssl >/dev/null \
- && sh /tmp/setup-host.sh /etc/microvault/openbao /backups \
+ && APP_ROLES="$APP_ROLES" sh /tmp/setup-host.sh /etc/microvault/openbao /backups \
  && mkdir -p /run/secrets /openbao/tls \
  && cp -p /etc/microvault/openbao/seal.key /run/secrets/openbao_seal_key \
  && cp -p /etc/microvault/openbao/snapshot-secret-id /run/secrets/openbao_snapshot_secret_id \
  && cp -p /etc/microvault/openbao/operator-secret-id /run/secrets/openbao_operator_secret_id \
+ && for r in $APP_ROLES; do cp -p /etc/microvault/openbao/\$r-secret-id /run/secrets/openbao_\$(echo \$r | tr - _)_secret_id; done \
  && cp -p /etc/microvault/openbao/tls/* /openbao/tls/
 DOCKERFILE
 tar -C "$WORK/ctx" -c . | docker build -q -t "$ID" - >/dev/null
 
-envs=""
 keys=""
 for spec in "$@"; do
   role=${spec%%:*}
   rest=${spec#*:}
-  var=${rest%%:*}
-  rest=${rest#*:}
   roleKeys=${rest%%:*}
   rolePaths=""
   case $rest in *:*) rolePaths=${rest#*:} ;; esac
-  secret=$(randhex)
-  envs="$envs -e $var=$secret"
-  echo "$role $secret $roleKeys $rolePaths" >> "$WORK/roles"
+  echo "$role $roleKeys $rolePaths" >> "$WORK/roles"
   for k in $(echo "$roleKeys" | tr ',' ' '); do
     case " $keys " in *" $k "*) ;; *) keys="$keys $k" ;; esac
   done
 done
 
 docker network create "$ID" >/dev/null
-# shellcheck disable=SC2086
-docker run -d --name "$ID" --network "$ID" --network-alias openbao $envs "$ID" server >/dev/null
+docker run -d --name "$ID" --network "$ID" --network-alias openbao "$ID" server >/dev/null
 i=0
 until docker exec "$ID" bao status -address=https://127.0.0.1:8200 -ca-cert=/openbao/tls/ca.crt >/dev/null 2>&1; do
   i=$((i + 1))
@@ -103,7 +102,8 @@ for p in $(docker exec "$ID" put-secrets.sh --paths); do
 done
 
 failed=0
-while read -r role secret roleKeys rolePaths; do
+while read -r role roleKeys rolePaths; do
+  secret=$(docker exec "$ID" cat "/run/secrets/openbao_$(echo "$role" | tr - _)_secret_id" < /dev/null)
   # shellcheck disable=SC2046
   sh "$HERE/check-deployment.sh" "$ID" "$ID" "$role" "$secret" $(echo "$roleKeys" | tr ',' ' ') \
     -- $(echo "$rolePaths" | tr ',' ' ') || failed=1

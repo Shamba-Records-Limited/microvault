@@ -10,7 +10,7 @@ import (
 
 func clearKeyEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range append([]string{"KEY_SOURCE", "OPENBAO_ADDR", "OPENBAO_ROLE_ID", "OPENBAO_SECRET_ID", "OPENBAO_CA_CERT", "OPENBAO_TRANSIT_MOUNT"}, seedVariables...) {
+	for _, k := range append([]string{"KEY_SOURCE", "OPENBAO_ADDR", "OPENBAO_ROLE_ID", "OPENBAO_SECRET_ID", "OPENBAO_SECRET_ID_FILE", "OPENBAO_CA_CERT", "OPENBAO_TRANSIT_MOUNT"}, seedVariables...) {
 		t.Setenv(k, "")
 	}
 }
