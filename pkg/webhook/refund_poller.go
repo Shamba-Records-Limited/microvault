@@ -229,7 +229,7 @@ func (p *RefundPoller) attemptFiatFailover(ctx context.Context, rec RefundPendin
 		slog.ErrorContext(ctx, "refund_poller: could not record the fiat payment id",
 			slog.String("request_id", fiatResult.RequestID), slog.Any("error", err))
 		p.alertOps(ctx, "Fiat Retry Not Recorded",
-			fmt.Sprintf("Fiat payment %s for loan %s was submitted, but its id was not saved. Missed webhooks for it will not be recovered.", fiatResult.RequestID, rec.LoanID))
+			fmt.Sprintf("Fiat payment %s for loan %s was submitted, but its id was not saved. Webhooks for it still settle the loan; if none arrives, look the payment up at YellowCard and settle the loan by hand.", fiatResult.RequestID, rec.LoanID))
 	}
 
 	if p.transactions != nil {

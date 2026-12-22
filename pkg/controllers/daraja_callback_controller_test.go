@@ -92,7 +92,7 @@ func (f *fakeMpesaRepo) UpsertFromPull(ctx context.Context, tx *models.MpesaTran
 	return nil
 }
 
-func (f *fakeMpesaRepo) ListUnappliedConfirmed(ctx context.Context, limit int) ([]*models.MpesaTransaction, error) {
+func (f *fakeMpesaRepo) ListUnappliedConfirmed(ctx context.Context, _ *models.MpesaTransaction, limit int) ([]*models.MpesaTransaction, error) {
 	return nil, nil
 }
 

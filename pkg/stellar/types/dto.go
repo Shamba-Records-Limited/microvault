@@ -7,6 +7,15 @@ import (
 	"github.com/stellar/go-stellar-sdk/keypair"
 )
 
+// TxValidity is how long a transaction we sign stays valid: its max time
+// bound is the build time plus TxValidity.
+const TxValidity = 300 * time.Second
+
+// SignedHook runs after signing and before submission with the transaction
+// hash and the end of its validity window. An error aborts the submission, so
+// nothing reaches the network that was not recorded.
+type SignedHook func(ctx context.Context, txHash string, validUntil time.Time) error
+
 // ============================================================================
 // Classic DTOs
 // ============================================================================
@@ -59,6 +68,9 @@ type SendUSDCRequest struct {
 	Memo        string // empty sends no memo
 	MemoType    string // "text", "id" or "hash"
 	Amount      int64  // Amount in stroops (USDC * 10^7)
+
+	// OnSigned, when set, records the signed transaction before submission.
+	OnSigned SignedHook
 }
 
 // SendUSDCResponse represents the result of a SendUSDC operation.
@@ -76,6 +88,9 @@ type SendUSDCResponse struct {
 type BorrowRequest struct {
 	RecipientAddress string // Child account recorded in Borrowed event (USDC goes to treasury)
 	Amount           int64  // Amount in smallest unit (stroops)
+
+	// OnSigned, when set, records the signed transaction before submission.
+	OnSigned SignedHook
 }
 
 // BorrowResponse represents the result of a borrow operation
@@ -95,10 +110,8 @@ type BorrowResponse struct {
 type RepayRequest struct {
 	Amount int64 // Amount to repay in smallest unit (stroops)
 
-	// OnSigned, when set, runs after signing and before submission with the
-	// transaction hash and the end of its validity window. An error aborts
-	// the submission, so nothing reaches the network that was not recorded.
-	OnSigned func(ctx context.Context, txHash string, validUntil time.Time) error
+	// OnSigned, when set, records the signed transaction before submission.
+	OnSigned SignedHook
 }
 
 // RepayForRequest represents a request to repay borrowed funds on behalf of a
@@ -107,6 +120,9 @@ type RepayRequest struct {
 type RepayForRequest struct {
 	BorrowerAddress string // Child account recorded in the Repaid event
 	Amount          int64  // Amount to repay in smallest unit (stroops)
+
+	// OnSigned, when set, records the signed transaction before submission.
+	OnSigned SignedHook
 }
 
 // RepayResponse represents the result of a repay operation.
@@ -133,6 +149,9 @@ type ProcessQueueResponse struct {
 // without minting shares. The treasury is always the source of the funds.
 type BumpYieldRequest struct {
 	Amount int64 // Amount to contribute in smallest unit (stroops)
+
+	// OnSigned, when set, records the signed transaction before submission.
+	OnSigned SignedHook
 }
 
 // BumpYieldResponse represents the result of a bump-yield operation

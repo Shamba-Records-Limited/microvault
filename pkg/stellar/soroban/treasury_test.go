@@ -754,3 +754,60 @@ func invokeArgs(t *testing.T, envelopeXDR string) []xdr.ScVal {
 	t.Fatal("no invoke host function operation in envelope")
 	return nil
 }
+
+func TestTreasuryInvocationsRecordTheSignedTransaction(t *testing.T) {
+	keys := stellartesting.NewTestKeys()
+	calls := []struct {
+		name   string
+		invoke func(s Service, hook types.SignedHook) error
+	}{
+		{name: "borrow", invoke: func(s Service, hook types.SignedHook) error {
+			_, err := s.BorrowFromVault(t.Context(), types.BorrowRequest{RecipientAddress: keys.UserPublic, Amount: 1000000000, OnSigned: hook})
+			return err
+		}},
+		{name: "repay_for", invoke: func(s Service, hook types.SignedHook) error {
+			_, err := s.RepayForVault(t.Context(), types.RepayForRequest{BorrowerAddress: keys.UserPublic, Amount: 500000000, OnSigned: hook})
+			return err
+		}},
+		{name: "bump_yield", invoke: func(s Service, hook types.SignedHook) error {
+			_, err := s.BumpYield(t.Context(), types.BumpYieldRequest{Amount: 500000000, OnSigned: hook})
+			return err
+		}},
+	}
+	mock := func(envelope *string) *stellartesting.MockRPCClient {
+		m := stellartesting.NewMockRPCClient()
+		m.SimulateTransactionFunc = func(context.Context, protocol.SimulateTransactionRequest) (protocol.SimulateTransactionResponse, error) {
+			return stellartesting.NewSimulationResponse().WithI128Result(1000000000).WithTransactionData().WithAuth().Build(), nil
+		}
+		m.SendTransactionFunc = func(_ context.Context, req protocol.SendTransactionRequest) (protocol.SendTransactionResponse, error) {
+			*envelope = req.Transaction
+			return protocol.SendTransactionResponse{}, errors.New("connection reset")
+		}
+		return m
+	}
+	for _, c := range calls {
+		t.Run(c.name+" records the submitted hash before submission", func(t *testing.T) {
+			var envelope, hooked string
+			err := c.invoke(newTestService(mock(&envelope)), func(_ context.Context, hash string, _ time.Time) error {
+				require.Empty(t, envelope, "hook must run before submission")
+				hooked = hash
+				return nil
+			})
+			require.ErrorIs(t, err, types.ErrSubmissionUnconfirmed)
+
+			generic, err := txnbuild.TransactionFromXDR(envelope)
+			require.NoError(t, err)
+			tx, ok := generic.Transaction()
+			require.True(t, ok)
+			want, err := tx.HashHex(stellartesting.TestNetworkPassphrase)
+			require.NoError(t, err)
+			assert.Equal(t, want, hooked)
+		})
+		t.Run(c.name+" hook error aborts before submission", func(t *testing.T) {
+			var envelope string
+			err := c.invoke(newTestService(mock(&envelope)), func(context.Context, string, time.Time) error { return errors.New("db down") })
+			require.Error(t, err)
+			assert.Empty(t, envelope)
+		})
+	}
+}

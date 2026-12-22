@@ -140,14 +140,16 @@ func (f *fakeFetcher) GetActiveMoneyGramLoans(_ context.Context, _ int) ([]LoanR
 }
 
 type fakeRecorder struct {
-	updates   []*stellaranchor.Transaction
-	sendHash  string
-	claims    int
-	releases  int
-	claimErr  error
-	refunds   []RefundRecord
-	refundErr error
-	mu        sync.Mutex
+	updates      []*stellaranchor.Transaction
+	sendHash     string
+	pendingHash  string
+	pendingUntil time.Time
+	claims       int
+	releases     int
+	claimErr     error
+	refunds      []RefundRecord
+	refundErr    error
+	mu           sync.Mutex
 
 	// fetcher, when set, sees each recorded refund wait on its next fetch, as
 	// the loan row would.
@@ -169,6 +171,13 @@ func (r *fakeRecorder) RecordRefundWait(_ context.Context, loanID string, polls 
 	return nil
 }
 
+func (r *fakeRecorder) RecordSendSigned(_ context.Context, _, h string, until time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pendingHash, r.pendingUntil = h, until
+	return nil
+}
+
 func (r *fakeRecorder) RecordSendAttempt(_ context.Context, _ string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -183,6 +192,7 @@ func (r *fakeRecorder) ClearSendAttempt(_ context.Context, _ string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.releases++
+	r.pendingHash = ""
 	return nil
 }
 
@@ -196,7 +206,7 @@ func (r *fakeRecorder) RecordTransactionUpdate(_ context.Context, _ string, tx *
 func (r *fakeRecorder) RecordSendUSDC(_ context.Context, _, h string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sendHash = h
+	r.sendHash, r.pendingHash = h, ""
 	return nil
 }
 
@@ -295,6 +305,15 @@ type fakeVerifier struct {
 	payments    []rpc.Payment
 	paymentsErr error
 	paymentsTo  []string
+
+	resolution rpc.TxResolution
+	resolveErr error
+	resolved   []string
+}
+
+func (v *fakeVerifier) ResolveSubmitted(_ context.Context, txHash string, _, _ time.Time) (rpc.TxResolution, error) {
+	v.resolved = append(v.resolved, txHash)
+	return v.resolution, v.resolveErr
 }
 
 func (v *fakeVerifier) TransactionSucceeded(_ context.Context, txHash string) (bool, error) {
@@ -321,9 +340,11 @@ func ledgerRefund(stroops int64) *fakeVerifier {
 }
 
 type fakeTreasury struct {
-	calls []sendCall
-	hash  string
-	err   error
+	calls      []sendCall
+	hash       string
+	validUntil time.Time
+	err        error
+	preSignErr error
 }
 
 type sendCall struct {
@@ -332,8 +353,16 @@ type sendCall struct {
 	stroops int64
 }
 
-func (t *fakeTreasury) SendUSDC(_ context.Context, dest string, memo offramp.Memo, stroops int64) (string, error) {
+func (t *fakeTreasury) SendUSDCSigned(ctx context.Context, dest string, memo offramp.Memo, stroops int64, onSigned types.SignedHook) (string, error) {
 	t.calls = append(t.calls, sendCall{dest, memo, stroops})
+	if t.preSignErr != nil {
+		return "", t.preSignErr
+	}
+	if onSigned != nil {
+		if err := onSigned(ctx, t.hash, t.validUntil); err != nil {
+			return "", err
+		}
+	}
 	if t.err != nil {
 		return "", t.err
 	}
@@ -410,7 +439,7 @@ func TestPoller_PendingUserTransferStart_SendsUSDC(t *testing.T) {
 		SequenceID:        "L-1",
 		MoneyGramTxID:     "mg-1",
 		ChildAccountIndex: 7,
-		PrincipalStroops:  500_000_000, // 50 USDC
+		SendStroops:       500_000_000, // 50 USDC
 	}}
 	p.poll(context.Background())
 
@@ -438,7 +467,7 @@ func TestPoller_PendingUserTransferStart_UnsendableMemo_RefusesBeforeClaim(t *te
 			}}`)
 			fetcher.loans = []LoanRecord{{
 				LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
-				PrincipalStroops: 500_000_000,
+				SendStroops: 500_000_000,
 			}}
 			p.poll(context.Background())
 
@@ -458,7 +487,7 @@ func TestPoller_PendingUserTransferStart_ClaimFails_PagesPayoutBlocked(t *testin
 	}}`)
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
-		PrincipalStroops: 500_000_000,
+		SendStroops: 500_000_000,
 	}}
 	p.poll(context.Background())
 
@@ -476,7 +505,7 @@ func TestPoller_PendingUserTransferStart_Sends_NoPayoutBlockedAlert(t *testing.T
 	}}`)
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
-		PrincipalStroops: 500_000_000,
+		SendStroops: 500_000_000,
 	}}
 	p.poll(context.Background())
 
@@ -494,7 +523,7 @@ func TestPoller_PendingUserTransferStart_AlreadySent_Skips(t *testing.T) {
 
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
-		PrincipalStroops: 500_000_000,
+		SendStroops: 500_000_000,
 	}}
 	p.poll(context.Background())
 	assert.Empty(t, treas.calls, "must not double-send when MG already observed the payment")
@@ -515,7 +544,7 @@ func TestPoller_PendingUserTransferStart_LocalSendMarker_PreventsDoubleSpend(t *
 
 	rec := LoanRecord{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
-		PrincipalStroops: 500_000_000,
+		SendStroops: 500_000_000,
 	}
 	fetcher.loans = []LoanRecord{rec}
 
@@ -545,7 +574,7 @@ func TestPoller_PendingUserTransferStart_ClaimsBeforeSending(t *testing.T) {
 	}}`)
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
-		PrincipalStroops: 500_000_000,
+		SendStroops: 500_000_000,
 	}}
 
 	p.poll(context.Background())
@@ -566,7 +595,7 @@ func TestPoller_PendingUserTransferStart_ClaimFails_DoesNotSend(t *testing.T) {
 	}}`)
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
-		PrincipalStroops: 500_000_000,
+		SendStroops: 500_000_000,
 	}}
 
 	p.poll(context.Background())
@@ -585,7 +614,7 @@ func TestPoller_PendingUserTransferStart_OnLedgerFailure_ReleasesClaim(t *testin
 	}}`)
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
-		PrincipalStroops: 500_000_000,
+		SendStroops: 500_000_000,
 	}}
 
 	p.poll(context.Background())
@@ -597,23 +626,97 @@ func TestPoller_PendingUserTransferStart_OnLedgerFailure_ReleasesClaim(t *testin
 
 // An unknown outcome (timeout) must keep the claim: a duplicate payment is
 // worse than a stalled loan.
-func TestPoller_PendingUserTransferStart_UnknownOutcome_KeepsClaim(t *testing.T) {
+func pendingStartJSON(extra string) string {
+	return `{"transaction":{
+		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
+		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id"` + extra + `
+	}}`
+}
+
+func TestPoller_PendingUserTransferStart_UnknownOutcome_RecordsTheSignedSend(t *testing.T) {
 	p, srv, fetcher, recorder, _, treas, alerts := newTestPoller(t)
 	treas.err = fmt.Errorf("context deadline exceeded")
-	srv.setTransactionJSON(`{"transaction":{
-		"id":"mg-1","kind":"withdrawal","status":"pending_user_transfer_start",
-		"withdraw_anchor_account":"GANCHOR","withdraw_memo":"4242","withdraw_memo_type":"id"
-	}}`)
-	fetcher.loans = []LoanRecord{{
-		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
-		PrincipalStroops: 500_000_000,
-	}}
+	treas.validUntil = time.Unix(1_900_000_000, 0)
+	srv.setTransactionJSON(pendingStartJSON(""))
+	fetcher.loans = []LoanRecord{{LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1", SendStroops: 500_000_000}}
 
 	p.poll(context.Background())
 
 	assert.Equal(t, 1, recorder.claims)
 	assert.Equal(t, 0, recorder.releases, "unknown outcome must keep the claim to prevent a double-spend")
+	assert.Equal(t, "stellar-tx-hash", recorder.pendingHash, "the signed hash is on the loan before submission")
+	assert.Equal(t, treas.validUntil, recorder.pendingUntil)
+	assert.Empty(t, alerts.calls, "resolved against the ledger, not by a person")
+}
+
+func TestPoller_PendingUserTransferStart_FailureBeforeSigning_ReleasesClaim(t *testing.T) {
+	p, srv, fetcher, recorder, _, treas, alerts := newTestPoller(t)
+	treas.preSignErr = errors.New("could not load the treasury account")
+	srv.setTransactionJSON(pendingStartJSON(""))
+	fetcher.loans = []LoanRecord{{LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1", SendStroops: 500_000_000}}
+
+	p.poll(context.Background())
+
+	assert.Equal(t, 1, recorder.releases, "nothing was submitted, so the next tick may send")
+	assert.Empty(t, recorder.pendingHash)
+	assert.Empty(t, alerts.calls)
+}
+
+func TestPoller_PendingUserTransferStart_ResolvesAPendingSend(t *testing.T) {
+	tests := []struct {
+		name         string
+		outcome      rpc.TxOutcome
+		wantSendHash string
+		wantReleases int
+		wantAlert    bool
+	}{
+		{name: "landed is recorded as sent", outcome: rpc.TxSucceeded, wantSendHash: "pending-hash"},
+		{name: "failed releases the claim", outcome: rpc.TxFailed, wantReleases: 1},
+		{name: "never landed releases the claim", outcome: rpc.TxNeverLanded, wantReleases: 1},
+		{name: "unresolved waits", outcome: rpc.TxUnresolved},
+		{name: "outside retention alerts", outcome: rpc.TxOutsideRetention, wantAlert: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, srv, fetcher, recorder, _, treas, alerts := newTestPoller(t)
+			p.verifier = &fakeVerifier{resolution: rpc.TxResolution{Outcome: tt.outcome}}
+			srv.setTransactionJSON(pendingStartJSON(""))
+			fetcher.loans = []LoanRecord{{
+				LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1", SendStroops: 500_000_000,
+				HasStellarSend: true, PendingSendHash: "pending-hash", PendingSendValidUntil: time.Now(),
+			}}
+
+			p.poll(context.Background())
+
+			assert.Empty(t, treas.calls, "a pending send is resolved, never sent again")
+			assert.Equal(t, tt.wantSendHash, recorder.sendHash)
+			assert.Equal(t, tt.wantReleases, recorder.releases)
+			assert.Equal(t, tt.wantAlert, len(alerts.calls) > 0)
+		})
+	}
+}
+
+func TestPoller_PendingUserTransferStart_RefusesToSendMoreThanMoneyGramExpects(t *testing.T) {
+	p, srv, fetcher, recorder, _, treas, alerts := newTestPoller(t)
+	srv.setTransactionJSON(pendingStartJSON(`,"amount_in":"19.60","amount_in_asset":"stellar:USDC"`))
+	fetcher.loans = []LoanRecord{{LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1", SendStroops: 200_000_000}}
+
+	p.poll(context.Background())
+
+	assert.Empty(t, treas.calls)
+	assert.Zero(t, recorder.claims)
 	assert.NotEmpty(t, alerts.calls)
+}
+
+func TestPoller_PendingUserTransferStart_SendsWhatMoneyGramExpects(t *testing.T) {
+	p, srv, fetcher, _, _, treas, _ := newTestPoller(t)
+	srv.setTransactionJSON(pendingStartJSON(`,"amount_in":"19.60","amount_in_asset":"stellar:USDC"`))
+	fetcher.loans = []LoanRecord{{LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1", SendStroops: 196_000_000}}
+
+	p.poll(context.Background())
+
+	require.Len(t, treas.calls, 1)
+	assert.Equal(t, int64(196_000_000), treas.calls[0].stroops)
 }
 
 func TestPoller_PendingUserTransferComplete_DriftAlert(t *testing.T) {
@@ -760,7 +863,7 @@ func refundPendingLoan(principalStroops int64) LoanRecord {
 		LoanID:             "L-1",
 		SequenceID:         "L-1",
 		MoneyGramTxID:      "mg-1",
-		PrincipalStroops:   principalStroops,
+		SendStroops:        principalStroops,
 		DisbursementStatus: statusRefundPending,
 	}
 }
@@ -998,7 +1101,7 @@ func TestPoller_Refunded_FirstTickMarksPendingThenSettles(t *testing.T) {
 	// First observation: loan is still mg_initiated.
 	fetcher.loans = []LoanRecord{{
 		LoanID: "L-1", SequenceID: "L-1", MoneyGramTxID: "mg-1",
-		PrincipalStroops: 500000000, DisbursementStatus: "mg_initiated",
+		SendStroops: 500000000, DisbursementStatus: "mg_initiated",
 	}}
 	p.poll(context.Background())
 
@@ -1243,6 +1346,7 @@ func TestPoller_Refunded_NoRefundsObject_CeilingDisabled(t *testing.T) {
 func (d *fakeDisbursement) RecordDisbursementCompletion(context.Context, string, contracts.CompletionFinancials) error {
 	return nil
 }
+
 func (d *fakeDisbursement) IsDirectSettlement(context.Context, string) (bool, error) {
 	return false, nil
 }

@@ -14,7 +14,9 @@ import (
 	"github.com/Shamba-Records-Limited/microvault/pkg/contracts"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/offramp"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/stellaranchor"
+	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/rpc"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/types"
+	"github.com/Shamba-Records-Limited/microvault/pkg/utils"
 )
 
 // This file holds the withdrawal direction: cash out, treasury to MoneyGram to
@@ -33,6 +35,8 @@ const (
 )
 
 const payoutSendWindow = 30 * time.Minute
+
+const subjectSendUnresolvable = "MoneyGram USDC send outcome unresolvable"
 
 const subjectPayoutBlocked = "MoneyGram payout blocked before send"
 
@@ -148,6 +152,10 @@ func withdrawMemo(tx *stellaranchor.Transaction) offramp.Memo {
 // handlePendingUserTransferStart sends treasury USDC to MG's anchor account
 // using the memo MG provided. Idempotency is best-effort; see doc.go.
 func (p *Poller) handlePendingUserTransferStart(ctx context.Context, rec LoanRecord, tx *stellaranchor.Transaction) {
+	if rec.PendingSendHash != "" {
+		p.resolvePendingSend(ctx, rec)
+		return
+	}
 	if tx.StellarTransactionID != "" || rec.HasStellarSend {
 		// Already observed — wait for MG to advance. Logged because this is
 		// otherwise a silent permanent no-op: if MG reports a stellar_transaction_id
@@ -165,10 +173,16 @@ func (p *Poller) handlePendingUserTransferStart(ctx context.Context, rec LoanRec
 		p.alertPayoutBlocked(ctx, rec, "MoneyGram returned no withdraw_anchor_account")
 		return
 	}
-	if rec.PrincipalStroops <= 0 {
-		p.logger.ErrorContext(ctx, "loan has no principal_stroops to send",
+	if rec.SendStroops <= 0 {
+		p.logger.ErrorContext(ctx, "loan has no amount to send",
 			"loan_id", rec.LoanID)
-		p.alertPayoutBlocked(ctx, rec, "the loan has no principal_stroops to send")
+		p.alertPayoutBlocked(ctx, rec, "the loan has no amount to send")
+		return
+	}
+	if expected, ok := utils.ParseDecimalStroops(tx.AmountIn); ok && expected > 0 && expected < rec.SendStroops {
+		p.logger.ErrorContext(ctx, "MoneyGram expects less than the loan would send; refusing to send",
+			"loan_id", rec.LoanID, "mg_tx_id", rec.MoneyGramTxID, "amount_in", tx.AmountIn, "send_stroops", rec.SendStroops)
+		p.alertPayoutBlocked(ctx, rec, fmt.Sprintf("MoneyGram expects %s USDC but the loan would send %d stroops", tx.AmountIn, rec.SendStroops))
 		return
 	}
 	memo := withdrawMemo(tx)
@@ -196,35 +210,43 @@ func (p *Poller) handlePendingUserTransferStart(ctx context.Context, rec LoanRec
 		"destination", tx.WithdrawAnchorAccount,
 		"memo", memo.Value,
 		"memo_type", memo.Type,
-		"amount_stroops", rec.PrincipalStroops,
+		"amount_stroops", rec.SendStroops,
 	)
 
-	txHash, err := p.treasury.SendUSDC(ctx, tx.WithdrawAnchorAccount, memo, rec.PrincipalStroops)
+	var signedHash string
+	txHash, err := p.treasury.SendUSDCSigned(ctx, tx.WithdrawAnchorAccount, memo, rec.SendStroops,
+		func(ctx context.Context, hash string, validUntil time.Time) error {
+			if err := p.recorder.RecordSendSigned(ctx, rec.LoanID, hash, validUntil); err != nil {
+				return err
+			}
+			signedHash = hash
+			return nil
+		})
 	if err != nil {
 		p.logger.ErrorContext(ctx, "SendUSDC failed",
-			"loan_id", rec.LoanID, "error", err)
+			"loan_id", rec.LoanID, "tx_hash", signedHash, "error", err)
 
-		if errors.Is(err, types.ErrTransactionFailedOnLedger) {
-			// The transaction was included but its operation failed (e.g.
-			// PAYMENT_UNDERFUNDED): the fee was burned, no USDC moved. Safe to
-			// release the claim so a later tick retries once the cause is fixed.
+		if signedHash == "" || errors.Is(err, types.ErrTransactionFailedOnLedger) {
+			// Nothing was submitted, or the transaction was included but its
+			// operation failed (e.g. PAYMENT_UNDERFUNDED): no USDC moved, so a
+			// later tick may send again.
 			if cerr := p.recorder.ClearSendAttempt(ctx, rec.LoanID); cerr != nil {
-				p.logger.ErrorContext(ctx, "failed to release send claim after on-ledger failure; loan will not retry until cleared manually",
+				p.logger.ErrorContext(ctx, "failed to release send claim after a send that moved nothing; loan will not retry until cleared manually",
 					"loan_id", rec.LoanID, "error", cerr)
 			}
-			p.alertOps(ctx, "MoneyGram USDC send failed on ledger",
-				fmt.Sprintf("Loan %s: payment to %s failed on ledger (no funds moved), will retry: %v",
-					rec.LoanID, tx.WithdrawAnchorAccount, err))
+			if signedHash != "" {
+				p.alertOps(ctx, "MoneyGram USDC send failed on ledger",
+					fmt.Sprintf("Loan %s: payment to %s failed on ledger (no funds moved), will retry: %v",
+						rec.LoanID, tx.WithdrawAnchorAccount, err))
+			}
 			return
 		}
 
-		// Outcome unknown (submission error, poll timeout): the payment may or
-		// may not have landed. Keep the claim — a duplicate payment is worse
-		// than a stalled loan — and escalate for manual reconciliation.
-		p.alertOps(ctx, "MoneyGram USDC send outcome UNKNOWN — manual reconciliation required",
-			fmt.Sprintf("Loan %s: SendUSDC to %s returned %v. The payment may have landed. "+
-				"Verify on-chain before clearing ramp_stellar_tx_hash; clearing it allows a re-send.",
-				rec.LoanID, tx.WithdrawAnchorAccount, err))
+		// Outcome unknown: the signed payment may still land. Its hash is on
+		// the loan, so the next tick settles it against the ledger rather
+		// than sending again.
+		p.logger.WarnContext(ctx, "MoneyGram USDC send outcome unknown; will resolve against the ledger",
+			"loan_id", rec.LoanID, "tx_hash", signedHash, "destination", tx.WithdrawAnchorAccount)
 		return
 	}
 	p.logger.InfoContext(ctx, "USDC sent to MoneyGram",
@@ -232,6 +254,49 @@ func (p *Poller) handlePendingUserTransferStart(ctx context.Context, rec LoanRec
 	if err := p.recorder.RecordSendUSDC(ctx, rec.LoanID, txHash); err != nil {
 		p.logger.WarnContext(ctx, "failed to record SendUSDC tx hash",
 			"loan_id", rec.LoanID, "error", err)
+	}
+}
+
+// resolvePendingSend settles a signed send whose outcome was not confirmed:
+// landed is recorded as sent, failed or expired releases the claim so the next
+// tick sends again, and anything else waits.
+func (p *Poller) resolvePendingSend(ctx context.Context, rec LoanRecord) {
+	if p.verifier == nil {
+		p.logger.WarnContext(ctx, "unconfirmed MoneyGram send and no verifier to resolve it",
+			"loan_id", rec.LoanID, "tx_hash", rec.PendingSendHash)
+		return
+	}
+	res, err := p.verifier.ResolveSubmitted(ctx, rec.PendingSendHash,
+		rec.PendingSendValidUntil.Add(-types.TxValidity), rec.PendingSendValidUntil)
+	if err != nil {
+		p.logger.WarnContext(ctx, "could not look up the unconfirmed MoneyGram send",
+			"loan_id", rec.LoanID, "tx_hash", rec.PendingSendHash, "error", err)
+		return
+	}
+	switch res.Outcome {
+	case rpc.TxSucceeded:
+		if err := p.recorder.RecordSendUSDC(ctx, rec.LoanID, rec.PendingSendHash); err != nil {
+			p.logger.ErrorContext(ctx, "MoneyGram send landed but could not be recorded",
+				"loan_id", rec.LoanID, "tx_hash", rec.PendingSendHash, "error", err)
+			return
+		}
+		p.logger.InfoContext(ctx, "unconfirmed MoneyGram send resolved as landed",
+			"loan_id", rec.LoanID, "tx_hash", rec.PendingSendHash, "ledger", res.Ledger)
+	case rpc.TxFailed, rpc.TxNeverLanded:
+		if err := p.recorder.ClearSendAttempt(ctx, rec.LoanID); err != nil {
+			p.logger.ErrorContext(ctx, "could not release the claim of a send that never landed",
+				"loan_id", rec.LoanID, "tx_hash", rec.PendingSendHash, "error", err)
+			return
+		}
+		p.logger.WarnContext(ctx, "unconfirmed MoneyGram send resolved as not sent; will send again",
+			"loan_id", rec.LoanID, "tx_hash", rec.PendingSendHash, "outcome", res.Outcome)
+	case rpc.TxOutsideRetention:
+		p.alertOps(ctx, subjectSendUnresolvable,
+			fmt.Sprintf("Loan %s: USDC send %s is older than the RPC's history. Check it against an archive, "+
+				"then record it as the send hash or clear it to allow a re-send.", rec.LoanID, rec.PendingSendHash))
+	default:
+		p.logger.DebugContext(ctx, "unconfirmed MoneyGram send not yet resolvable",
+			"loan_id", rec.LoanID, "tx_hash", rec.PendingSendHash)
 	}
 }
 
@@ -356,7 +421,7 @@ func (p *Poller) handleRefunded(ctx context.Context, rec LoanRecord, tx *stellar
 			"loan_id", rec.LoanID, "mg_tx_id", rec.MoneyGramTxID)
 		p.alertOps(ctx, "MoneyGram refund settled to zero",
 			fmt.Sprintf("Loan %s: MG reported a refund of 0 after we sent %d stroops. Needs manual review.",
-				rec.LoanID, rec.PrincipalStroops))
+				rec.LoanID, rec.SendStroops))
 		return
 	}
 	p.crossCheckReportedRefund(ctx, rec, tx, net)
@@ -447,11 +512,11 @@ func (p *Poller) settleRefund(ctx context.Context, rec LoanRecord, refundHash st
 	var shortfall, excess int64
 	repay := net
 	switch {
-	case rec.PrincipalStroops > net:
-		shortfall = rec.PrincipalStroops - net
-	case net > rec.PrincipalStroops:
-		excess = net - rec.PrincipalStroops
-		repay = rec.PrincipalStroops
+	case rec.SendStroops > net:
+		shortfall = rec.SendStroops - net
+	case net > rec.SendStroops:
+		excess = net - rec.SendStroops
+		repay = rec.SendStroops
 	}
 
 	// Persist before repaying: if the repay crashes mid-flight, the row still
@@ -469,26 +534,26 @@ func (p *Poller) settleRefund(ctx context.Context, rec LoanRecord, refundHash st
 	if shortfall > 0 {
 		p.logger.WarnContext(ctx, "REFUND SHORTFALL: MG returned less than we sent",
 			"loan_id", rec.LoanID,
-			"sent_stroops", rec.PrincipalStroops,
+			"sent_stroops", rec.SendStroops,
 			"returned_stroops", net,
 			"shortfall_stroops", shortfall)
 		p.alertOps(ctx, "MoneyGram refund shortfall",
 			fmt.Sprintf("Loan %s: sent %d stroops, MG returned %d, shortfall %d. "+
 				"Vault repaid with what came back; treasury absorbed the difference.",
-				rec.LoanID, rec.PrincipalStroops, net, shortfall))
+				rec.LoanID, rec.SendStroops, net, shortfall))
 	}
 
 	if excess > 0 {
 		p.logger.WarnContext(ctx, "REFUND EXCESS: MG returned more than we sent",
 			"loan_id", rec.LoanID,
-			"sent_stroops", rec.PrincipalStroops,
+			"sent_stroops", rec.SendStroops,
 			"returned_stroops", net,
 			"excess_stroops", excess)
 		p.alertOps(ctx, "MoneyGram refund excess",
 			fmt.Sprintf("Loan %s: sent %d stroops, MG returned %d, excess %d. "+
 				"Vault repaid the principal; the excess is held in the funds wallet "+
 				"for an admin to settle.",
-				rec.LoanID, rec.PrincipalStroops, net, excess))
+				rec.LoanID, rec.SendStroops, net, excess))
 	}
 
 	// Repay only what came back. Repaying the full principal would draw the
@@ -619,7 +684,7 @@ func (p *Poller) awaitRefundDetails(ctx context.Context, rec LoanRecord, tx *ste
 		fmt.Sprintf("Loan %s (MG tx %s): status=refunded after %d polls but the SEP-24 refunds "+
 			"object is absent, so no refund transaction hash is available and the vault has not "+
 			"been repaid. We sent %d stroops. Verify on-chain whether the anchor returned funds "+
-			"and settle manually.", rec.LoanID, rec.MoneyGramTxID, attempts, rec.PrincipalStroops))
+			"and settle manually.", rec.LoanID, rec.MoneyGramTxID, attempts, rec.SendStroops))
 }
 
 // clearRefundWait resets the wait count once MG supplies refund payments, so

@@ -214,7 +214,7 @@ func (s *service) simulateContractCall(
 		IncrementSequenceNum: true,
 		BaseFee:              txnbuild.MinBaseFee,
 		Preconditions: txnbuild.Preconditions{
-			TimeBounds: txnbuild.NewTimeout(300),
+			TimeBounds: txnbuild.NewTimeout(int64(types.TxValidity.Seconds())),
 		},
 		Operations: []txnbuild.Operation{op},
 	})
@@ -337,7 +337,7 @@ func (s *service) submitOnce(
 		IncrementSequenceNum: true,
 		BaseFee:              fee,
 		Preconditions: txnbuild.Preconditions{
-			TimeBounds: txnbuild.NewTimeout(300),
+			TimeBounds: txnbuild.NewTimeout(int64(types.TxValidity.Seconds())),
 		},
 		Operations: []txnbuild.Operation{op},
 	})
@@ -452,8 +452,7 @@ func (s *service) invokeSignedHooked(
 	return resp, err
 }
 
-// signedHook is types.RepayRequest.OnSigned as the submit path sees it.
-type signedHook func(ctx context.Context, txHash string, validUntil time.Time) error
+type signedHook = types.SignedHook
 
 // invokeSignedTx is invokeSigned without the span.
 func (s *service) invokeSignedTx(

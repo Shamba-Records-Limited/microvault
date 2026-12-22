@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/keys"
 	"github.com/Shamba-Records-Limited/microvault/pkg/telemetry"
@@ -175,7 +176,7 @@ func (s *service) createSponsoredAccount(ctx context.Context, req types.CreateAc
 			IncrementSequenceNum: true,
 			BaseFee:              txnbuild.MinBaseFee,
 			Preconditions: txnbuild.Preconditions{
-				TimeBounds: txnbuild.NewTimeout(300),
+				TimeBounds: txnbuild.NewTimeout(int64(types.TxValidity.Seconds())),
 			},
 			Operations: ops,
 		},
@@ -321,7 +322,7 @@ func (s *service) establishSponsoredTrustline(ctx context.Context, req types.Est
 			IncrementSequenceNum: true,
 			BaseFee:              txnbuild.MinBaseFee,
 			Preconditions: txnbuild.Preconditions{
-				TimeBounds: txnbuild.NewTimeout(300),
+				TimeBounds: txnbuild.NewTimeout(int64(types.TxValidity.Seconds())),
 			},
 			Operations: ops,
 		},
@@ -494,7 +495,7 @@ func (s *service) sponsoredPaymentTransaction(ctx context.Context, req types.Spo
 			IncrementSequenceNum: true,
 			BaseFee:              txnbuild.MinBaseFee,
 			Preconditions: txnbuild.Preconditions{
-				TimeBounds: txnbuild.NewTimeout(300),
+				TimeBounds: txnbuild.NewTimeout(int64(types.TxValidity.Seconds())),
 			},
 			Operations: ops,
 		},
@@ -699,7 +700,7 @@ func (s *service) sendUSDC(ctx context.Context, req types.SendUSDCRequest) (*typ
 		IncrementSequenceNum: true,
 		BaseFee:              txnbuild.MinBaseFee,
 		Preconditions: txnbuild.Preconditions{
-			TimeBounds: txnbuild.NewTimeout(300),
+			TimeBounds: txnbuild.NewTimeout(int64(types.TxValidity.Seconds())),
 		},
 		Operations: ops,
 		Memo:       memo,
@@ -716,6 +717,17 @@ func (s *service) sendUSDC(ctx context.Context, req types.SendUSDCRequest) (*typ
 	if err != nil {
 		s.logger.ErrorContext(ctx, "SendUSDC: failed to sign transaction", slog.String("error", err.Error()))
 		return nil, types.ErrFailedToSignWithSponsorKey
+	}
+
+	if req.OnSigned != nil {
+		txHash, err := tx.HashHex(s.networkPassphrase)
+		if err != nil {
+			return nil, classicErr("send_usdc").Code(pkgErrors.CodeBuildFailed).Wrapf(err, "could not hash the signed payment")
+		}
+		if err := req.OnSigned(ctx, txHash, time.Unix(tx.Timebounds().MaxTime, 0)); err != nil {
+			return nil, classicErr("send_usdc").Code(pkgErrors.CodeStateWriteFailed).With(pkgErrors.AttrTxHash, txHash).
+				Wrapf(err, "signed payment could not be recorded; not submitted")
+		}
 	}
 
 	// 5. Convert to XDR and submit

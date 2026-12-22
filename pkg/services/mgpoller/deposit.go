@@ -130,9 +130,16 @@ type RepaymentRecorder interface {
 // borrower. It repays the loan's debt at the current borrow index, not the
 // borrower's quoted payoff: the service fee and any quote surplus stay with
 // the treasury.
+// RepayForBorrower must be safe to call again after any outcome: a repay that
+// already landed returns its hash rather than repaying twice, and one still
+// unconfirmed returns ErrVaultLegPending.
 type VaultRepayer interface {
 	RepayForBorrower(ctx context.Context, loanID, borrowerAddress string) (txHash string, amountStroops int64, err error)
 }
+
+// ErrVaultLegPending reports a repay submitted earlier whose outcome the
+// ledger cannot settle yet. The driver polls again later.
+var ErrVaultLegPending = errors.New("vault repay is still unconfirmed")
 
 // RepaymentNotifier sends the borrower-facing messages for the cash-in rail.
 // Optional: a nil notifier logs instead, which keeps the state machine
@@ -460,6 +467,11 @@ func (d *DepositDriver) handleCompleted(ctx context.Context, rec RepaymentRecord
 	d.checkDepositShortfall(ctx, rec, tx)
 
 	hash, repaid, err := d.vault.RepayForBorrower(ctx, rec.LoanID, rec.BorrowerAddress)
+	if errors.Is(err, ErrVaultLegPending) {
+		d.logger.InfoContext(ctx, "vault repay_for still unconfirmed; polling again", "loan_id", rec.LoanID)
+		d.reschedule(ctx, rec, d.cfg.DepositActiveBackoff)
+		return
+	}
 	if OutcomeUnknown(err) {
 		d.vaultOutcomeUnknown(ctx, rec, err)
 		return
@@ -470,12 +482,14 @@ func (d *DepositDriver) handleCompleted(ctx context.Context, rec RepaymentRecord
 	}
 
 	if err := d.recorder.MarkSettled(ctx, rec.LoanID, hash, repaid); err != nil {
-		// The chain moved but the row did not. Loud, because the next tick
-		// would see funds_received again and could repay a second time.
+		// The chain moved but the row did not. The repayer returns the landed
+		// repay on the next call, so retrying settles the row without paying
+		// twice.
 		d.logger.ErrorContext(ctx, "vault repay_for succeeded but settlement was not recorded",
 			"loan_id", rec.LoanID, "vault_tx_hash", hash, "error", err)
 		d.alertOps(ctx, "Repayment settled on-chain but not recorded",
-			fmt.Sprintf("Loan %s: repay_for landed as %s but the loan row was not updated. Do not let this loan be repaid again.", rec.LoanID, hash))
+			fmt.Sprintf("Loan %s: repay_for landed as %s but the loan row was not updated; retrying the record.", rec.LoanID, hash))
+		d.reschedule(ctx, rec, d.cfg.DepositActiveBackoff)
 		return
 	}
 

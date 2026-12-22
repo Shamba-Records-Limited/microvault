@@ -34,6 +34,12 @@ type (
 	ContractError                       = types.ContractError
 )
 
+// TxValidity is types.TxValidity.
+const TxValidity = types.TxValidity
+
+// SignedHook is types.SignedHook.
+type SignedHook = types.SignedHook
+
 // Re-export error variables
 var (
 	ErrFailedToBuildTransaction      = types.ErrFailedToBuildTransaction

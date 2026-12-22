@@ -14,6 +14,7 @@ import (
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/offramp"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/stellaranchor"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/rpc"
+	"github.com/Shamba-Records-Limited/microvault/pkg/stellar/types"
 
 	"github.com/samber/oops"
 
@@ -31,12 +32,16 @@ type LoanRecord struct {
 	SequenceID           string  // = loans.ramp_sequence_id
 	MoneyGramTxID        string  // = loans.ramp_request_id
 	ChildAccountIndex    uint32  // for SEP-10 memo re-derivation
-	PrincipalStroops     int64   // USDC stroops to send to MG anchor
+	SendStroops          int64   // USDC stroops to send to the MG anchor
 	RequestedLocalAmount float64 // KES the user typed in USSD; used for drift alerts
 	HasStellarSend       bool    // true once MG.tx.stellar_transaction_id is observed
-	DisbursementStatus   string
-	PhoneNumber          string
-	UserID               string
+	// PendingSendHash is a signed send whose outcome is not yet known, valid
+	// until PendingSendValidUntil. Empty once the send is confirmed.
+	PendingSendHash       string
+	PendingSendValidUntil time.Time
+	DisbursementStatus    string
+	PhoneNumber           string
+	UserID                string
 	// RefundWaitPolls counts the ticks spent waiting for MoneyGram to publish
 	// the payments of a declared refund. Stored on the loan, so a restart or
 	// a new worker leader carries on counting.
@@ -68,6 +73,10 @@ type LoanRecorder interface {
 	// re-send. The claim makes LoanRecord.HasStellarSend true on reload.
 	RecordSendAttempt(ctx context.Context, loanID string) error
 
+	// RecordSendSigned records the signed send before it is submitted, so an
+	// unknown outcome can be resolved against the ledger.
+	RecordSendSigned(ctx context.Context, loanID, txHash string, validUntil time.Time) error
+
 	// ClearSendAttempt releases the claim. Only called when the payment
 	// definitively did not move funds, so a later tick may safely retry.
 	ClearSendAttempt(ctx context.Context, loanID string) error
@@ -94,10 +103,16 @@ type RefundRecord struct {
 	// they appear on-ledger rather than from the anchor's reported amounts.
 	NetStroops int64
 
-	// ShortfallStroops is PrincipalStroops - NetStroops when MG returned less
+	// ShortfallStroops is SendStroops - NetStroops when MG returned less
 	// than we sent, otherwise zero. Non-zero means the treasury absorbed the
 	// difference and the loan needs a human to settle it.
 	ShortfallStroops int64
+}
+
+// TreasurySender pays USDC from the treasury, recording the signed payment
+// with onSigned before it is submitted.
+type TreasurySender interface {
+	SendUSDCSigned(ctx context.Context, destination string, memo offramp.Memo, amount int64, onSigned types.SignedHook) (txHash string, err error)
 }
 
 // PaymentVerifier confirms that a Stellar transaction an anchor claims to have
@@ -110,6 +125,9 @@ type PaymentVerifier interface {
 	// anchor's outbound refund and our own inbound payment to that anchor are
 	// both "successful transactions", so success alone cannot tell them apart.
 	PaymentsTo(ctx context.Context, txHash, destination, assetCode, assetIssuer string) ([]rpc.Payment, error)
+
+	// ResolveSubmitted settles the outcome of a transaction we signed.
+	ResolveSubmitted(ctx context.Context, txHash string, submittedAfter, validUntil time.Time) (rpc.TxResolution, error)
 }
 
 // AlertService receives ops alerts when something needs human attention.
@@ -252,7 +270,7 @@ type Poller struct {
 	fetcher      LoanFetcher
 	recorder     LoanRecorder
 	disbursement contracts.DisbursementUpdater
-	treasury     offramp.TreasuryTransfer
+	treasury     TreasurySender
 	verifier     PaymentVerifier
 	alerts       AlertService
 	cfg          PollerConfig
@@ -264,13 +282,14 @@ type Poller struct {
 
 // PollerDeps are the collaborators and settings a withdrawal Poller needs.
 // Client, Fetcher, Recorder, Disbursement and Treasury are required; Verifier,
-// Alerts and Logger may be nil.
+// Alerts and Logger may be nil. Without a Verifier an unknown send outcome is
+// left for a person.
 type PollerDeps struct {
 	Client       *moneygram.Client
 	Fetcher      LoanFetcher
 	Recorder     LoanRecorder
 	Disbursement contracts.DisbursementUpdater
-	Treasury     offramp.TreasuryTransfer
+	Treasury     TreasurySender
 	Verifier     PaymentVerifier
 	Alerts       AlertService
 	Config       PollerConfig

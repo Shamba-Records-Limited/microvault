@@ -51,7 +51,7 @@ func (s *service) BorrowFromVault(ctx context.Context, req types.BorrowRequest) 
 
 	args := []xdr.ScVal{treasuryAddr, recipientAddr, amountVal}
 
-	txResp, err := s.invokeSigned(ctx, s.treasury, fnName, args, errb)
+	txResp, err := s.invokeSignedHooked(ctx, s.treasury, fnName, args, errb, req.OnSigned)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +111,7 @@ func (s *service) RepayForVault(ctx context.Context, req types.RepayForRequest) 
 			Code(pkgErrors.CodeInvalidAddress).
 			Wrapf(types.ErrInvalidStellarAddress, "borrower address is required for an attributed repay")
 	}
-	return s.repay(ctx, req.BorrowerAddress, req.Amount, nil)
+	return s.repay(ctx, req.BorrowerAddress, req.Amount, req.OnSigned)
 }
 
 // repay is the shared body of RepayToVault and RepayForVault. An empty borrower
@@ -199,7 +199,7 @@ func (s *service) BumpYield(ctx context.Context, req types.BumpYieldRequest) (*t
 
 	args := []xdr.ScVal{treasuryAddr, amountVal}
 
-	txResp, err := s.invokeSigned(ctx, s.treasury, fnName, args, errb)
+	txResp, err := s.invokeSignedHooked(ctx, s.treasury, fnName, args, errb, req.OnSigned)
 	if err != nil {
 		return nil, err
 	}
