@@ -807,6 +807,9 @@ func New() (*Config, error) {
 // NewWith is New with application secrets read through getenv; every other
 // variable still comes from the environment.
 func NewWith(getenv func(string) string) (*Config, error) {
+	if err := validateGeneratedSecrets(getenv); err != nil {
+		return nil, err
+	}
 	serverEnvironment := os.Getenv("SERVER_ENVIRONMENT")
 	serverHost := os.Getenv("SERVER_HOST")
 	coreServerPort := os.Getenv("CORE_SERVER_PORT")

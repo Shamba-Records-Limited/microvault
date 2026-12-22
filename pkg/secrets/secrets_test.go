@@ -147,7 +147,7 @@ func TestConfigReadsEveryFieldThroughLookup(t *testing.T) {
 	values := map[string]string{}
 	for _, p := range Paths() {
 		for _, name := range p.Fields() {
-			values[name] = "value-of-" + name
+			values[name] = "value-of-" + name + strings.Repeat("-", config.MinGeneratedSecretLen)
 		}
 	}
 	cfg, err := config.NewWith(func(name string) string {

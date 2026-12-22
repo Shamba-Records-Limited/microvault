@@ -17,14 +17,33 @@ type YellowCardInFlight struct {
 	UpdatedAt  time.Time
 }
 
-// YellowCardStore lists YellowCard payouts awaiting an outcome.
+// PayoutState is where the loan behind a payout stands when an event arrives.
+type PayoutState int
+
+const (
+	// PayoutOpen awaits an outcome.
+	PayoutOpen PayoutState = iota
+	// PayoutCreating is still being submitted; no payment is recorded yet.
+	PayoutCreating
+	// PayoutSuperseded was replaced by a fiat retry.
+	PayoutSuperseded
+	// PayoutPaid already reached the borrower.
+	PayoutPaid
+	// PayoutClosed belongs to a loan that failed or was cancelled.
+	PayoutClosed
+)
+
+// YellowCardStore reads the state of YellowCard payouts.
 type YellowCardStore interface {
+	// YellowCardPayoutState reports where the payout behind sequenceID stands.
+	YellowCardPayoutState(ctx context.Context, sequenceID string) (PayoutState, error)
 	// InFlightYellowCardPayouts lists payouts last updated before cutoff that
 	// have no final outcome.
 	InFlightYellowCardPayouts(ctx context.Context, cutoff time.Time, limit int) ([]YellowCardInFlight, error)
 }
 
-// WithYellowCardStore enables the YellowCard reconciler.
+// WithYellowCardStore enables the YellowCard reconciler and keeps events for
+// replaced or finished payouts from changing the loan.
 func (s *Service) WithYellowCardStore(store YellowCardStore) *Service {
 	s.yellowCardStore = store
 	return s

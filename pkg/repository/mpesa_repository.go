@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	pkgErrors "github.com/Shamba-Records-Limited/microvault/pkg/errors"
 	"github.com/Shamba-Records-Limited/microvault/pkg/models"
@@ -66,15 +67,10 @@ type MpesaTransactionRepository interface {
 	// SetReversalState writes the reversal lifecycle state.
 	SetReversalState(ctx context.Context, transID string, state models.MpesaTransactionReversal) error
 
-	// UpdateFields sets the mutable fields a Pull reconciler fills in —
-	// unmasked MSISDN, loan attribution, confirmed status.
-	UpdateFields(ctx context.Context, tx *models.MpesaTransaction) error
-
 	// UpsertFromPull records tx if Pull is the first thing to see it — the
-	// callback was lost — or updates the mutable fields on the existing row
-	// when it was already recorded from a callback. This is the entry point
-	// the Pull reconciler uses instead of choosing between Record and
-	// UpdateFields itself.
+	// callback was lost — or confirms the row a callback recorded, taking
+	// the amount, reference and loan from Pull. A row already credited is
+	// left as it is.
 	UpsertFromPull(ctx context.Context, tx *models.MpesaTransaction) error
 
 	// ListUnappliedConfirmed returns confirmed, loan-attributed observations
@@ -234,30 +230,10 @@ func (r *mpesaTransactionRepository) SetReversalState(ctx context.Context, trans
 	return nil
 }
 
-// UpdateFields sets the mutable fields a Pull reconciler fills in.
-func (r *mpesaTransactionRepository) UpdateFields(ctx context.Context, tx *models.MpesaTransaction) error {
-	result := r.db.WithContext(ctx).
-		Model(&models.MpesaTransaction{}).
-		Where("trans_id = ?", tx.TransID).
-		Updates(map[string]any{
-			"msisdn_full": tx.MsidnFull,
-			"loan_id":     tx.LoanID,
-			"confirmed":   tx.Confirmed,
-		})
-	if result.Error != nil {
-		return ErrFailedToRecord
-	}
-	if result.RowsAffected == 0 {
-		return ErrMpesaNotFound
-	}
-	return nil
-}
-
-// UpsertFromPull records tx as new, falling back to updating the mutable
-// fields on the existing row when Record reports a conflict. This is what
-// makes Pull catch payments whose confirmation callback was lost — those have
-// no existing row, so Record succeeds; a row already recorded from a
-// callback falls through to UpdateFields.
+// UpsertFromPull records tx as new, falling back to confirmFromPull when
+// Record reports a conflict. This is what makes Pull catch payments whose
+// confirmation callback was lost: those have no existing row, so Record
+// succeeds.
 func (r *mpesaTransactionRepository) UpsertFromPull(ctx context.Context, tx *models.MpesaTransaction) error {
 	err := r.Record(ctx, tx)
 	if err == nil {
@@ -266,7 +242,46 @@ func (r *mpesaTransactionRepository) UpsertFromPull(ctx context.Context, tx *mod
 	if !errors.Is(err, ErrMpesaConflict) {
 		return err
 	}
-	return r.UpdateFields(ctx, tx)
+	return r.confirmFromPull(ctx, tx)
+}
+
+// confirmFromPull confirms a row a callback recorded, replacing what the
+// callback claimed with what Pull reports. A row already confirmed another
+// way keeps that and its loan; a row already credited is left as it is.
+func (r *mpesaTransactionRepository) confirmFromPull(ctx context.Context, tx *models.MpesaTransaction) error {
+	err := r.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		var have models.MpesaTransaction
+		if err := db.Clauses(clause.Locking{Strength: "UPDATE"}).Where("trans_id = ?", tx.TransID).Take(&have).Error; err != nil {
+			return err
+		}
+		if have.AmountKes != tx.AmountKes || (have.BillRefNumber != "" && have.BillRefNumber != tx.BillRefNumber) {
+			slog.ErrorContext(ctx, "mpesa callback disagrees with pull",
+				slog.String("trans_id", tx.TransID), slog.Bool("already_credited", have.AppliedStroops != nil),
+				slog.Int64("callback_amount_minor", have.AmountKes), slog.Int64("pull_amount_minor", tx.AmountKes))
+		}
+		if have.AppliedStroops != nil {
+			return nil
+		}
+		fields := map[string]any{"msisdn_full": tx.MsidnFull, "amount_kes": tx.AmountKes}
+		if tx.LoanID != nil || !have.Confirmed {
+			fields["loan_id"] = tx.LoanID
+		}
+		if !have.Confirmed {
+			fields["bill_ref_number"] = tx.BillRefNumber
+			fields["trans_time"] = tx.TransTime
+			fields["confirmed"] = tx.Confirmed
+			fields["confirmed_via"] = tx.ConfirmedVia
+		}
+		return db.Model(&models.MpesaTransaction{}).Where("trans_id = ?", tx.TransID).Updates(fields).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrMpesaNotFound
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "MpesaTransactionRepository.confirmFromPull: database error", slog.Any("error", err))
+		return ErrFailedToRecord
+	}
+	return nil
 }
 
 // ListUnappliedConfirmed returns the paybill sweep's queue.

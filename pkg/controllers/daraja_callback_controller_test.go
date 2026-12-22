@@ -88,10 +88,6 @@ func (f *fakeMpesaRepo) SetReversalState(ctx context.Context, transID string, st
 	return nil
 }
 
-func (f *fakeMpesaRepo) UpdateFields(ctx context.Context, tx *models.MpesaTransaction) error {
-	return nil
-}
-
 func (f *fakeMpesaRepo) UpsertFromPull(ctx context.Context, tx *models.MpesaTransaction) error {
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/background"
 	"github.com/Shamba-Records-Limited/microvault/pkg/middleware"
 	"github.com/Shamba-Records-Limited/microvault/pkg/mobile/sms"
 )
@@ -81,7 +82,9 @@ func (ctrl *SMSCallbackController) HandleDeliveryReport(c fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadRequest, "invalid delivery report")
 	}
 
-	go ctrl.handler.HandleReport(context.WithoutCancel(c.Context()), report)
+	background.Go(context.WithoutCancel(c.Context()), "sms_delivery_report", func(ctx context.Context) {
+		ctrl.handler.HandleReport(ctx, report)
+	})
 
 	return c.SendString("ok")
 }

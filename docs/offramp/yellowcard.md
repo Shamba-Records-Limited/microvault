@@ -107,12 +107,14 @@ background loop that runs every 30 seconds:
 2. The poller picks up every `refund_pending` loan and asks YC for its status.
 3. When YC reports `refunded` (crypto is back in our treasury), the poller
    **retries the payout in fiat mode**, same `_fiat` sequence id convention.
-4. Crucially, it first flips the loan's `settlement_method` to `fiat`
-   (`SetSettlementMethod`). Without this flip, when the retried payout later
-   completes, the webhook handler would still see `"direct"` and skip the Vault
-   repay, leaving borrowed USDC stranded. The flip makes the eventual completion
-   repay correctly.
-5. If the retry itself fails, or YC reports `refund_failed`, the loan is marked
+4. Crucially, it first claims the retry (`ClaimFiatRetry`): in one write the
+   loan takes the `_fiat` sequence id, its `settlement_method` becomes `fiat`
+   and its refund wait ends. The loan stays open, so the retry's outcome still
+   applies and its completion repays the Vault, and the retry is submitted only
+   once. Later events for the refunded payout no longer match the loan's
+   sequence id and are ignored.
+5. A fiat payout that comes back `refunded` is not retried. If the retry itself
+   fails, or YC reports `refund_failed`, the loan is marked
    terminally failed, ops is alerted, and the Vault is repaid (the crypto is back
    in treasury, so it should go home).
 
@@ -135,7 +137,7 @@ each event to a status change plus side effects.
 | `failed` (fiat) | Mark `failed`; SMS the borrower; alert ops |
 | `pending_liquidity` | YC's balance is low; they auto-retry for ~2h. Alert ops, change nothing |
 | `pending_refund` / `refund_processing` | A crypto refund is in flight; mark `refund_pending` |
-| `refunded` | Crypto is back; mark `refund_received` (the poller drives the fiat retry) |
+| `refunded` | The refund is back; keep the loan `refund_pending` until the poller retries it in fiat or fails it |
 | `refund_failed` | Mark `failed`; alert ops, **manual intervention needed** |
 | `processing` / `pending` / `created` | Mark `processing` |
 | `pending_settlement` | Direct mode only: YC is waiting for our crypto. Mark `direct_submitted` |
@@ -161,10 +163,12 @@ A few things worth calling out:
   string; we also accept Unix seconds, and an unreadable value decodes to zero
   rather than refusing the whole event. A strict integer field once turned
   every ISO-stamped webhook into a `400`, so no payout ever completed.
-- **A final outcome is applied once.** Before `complete` or `failed` is
-  applied, the loan is checked (`DisbursementSettled`); if it has already left
-  the in-flight statuses the event is ignored, so a repeated webhook does not
-  text the borrower again.
+- **Only the current payout can change the loan.** Every event is first checked
+  against the loan (`YellowCardPayoutState`). Events for a loan that already has
+  its outcome, or for a direct payout a `_fiat` one replaced, are ignored. If
+  such a payout reports `complete`, ops is alerted, since the borrower may have
+  been paid without a loan to show for it. A failure that arrives while the
+  payout is still being created only alerts ops; the creating call decides.
 
 ### When the webhook never arrives
 

@@ -23,6 +23,7 @@
 // RefundPoller (refund_poller.go) runs in the background on an interval, fetching
 // disbursements left in the refund-pending state — direct settlements whose USDC
 // was returned to the treasury — and attempting a fiat failover so the borrower
-// is still paid. It marks the loan's settlement method so the eventual completion
-// event takes the vault-repay path, and alerts ops when a case needs a human.
+// is still paid. The loan is pointed at the fiat payout before it is submitted, so
+// it stays open for that payout's outcome and ignores the refunded one's events.
+// Ops are alerted when a case needs a human.
 package webhook

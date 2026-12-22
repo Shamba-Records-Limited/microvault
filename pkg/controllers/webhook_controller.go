@@ -9,6 +9,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/background"
 	"github.com/Shamba-Records-Limited/microvault/pkg/middleware"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/yellowcard"
 	"github.com/Shamba-Records-Limited/microvault/pkg/webhook"
@@ -86,11 +87,11 @@ func (ctrl *WebhookController) HandleYellowCardWebhook(c fiber.Ctx) error {
 	}
 
 	ctx := context.WithoutCancel(c.Context())
-	go func() {
+	background.Go(ctx, "yellowcard_webhook", func(ctx context.Context) {
 		if err := ctrl.eventHandler.ProcessYellowCardEvent(ctx, event); err != nil {
 			slog.ErrorContext(ctx, "yellowcard webhook: failed to process event", slog.String("event", event.Event), slog.String("payment_id", event.PaymentID), slog.Any("error", err))
 		}
-	}()
+	})
 
 	return c.SendString("ok")
 }

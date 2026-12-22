@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/Shamba-Records-Limited/microvault/pkg/contracts"
 	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/yellowcard"
@@ -18,6 +21,7 @@ type fakeDisb struct {
 	completion       *contracts.CompletionFinancials
 	direct           bool
 	directErr        error
+	repays           int
 	updateErr        error
 }
 
@@ -43,8 +47,11 @@ func (f *fakeDisb) NotifyDisbursementFailed(context.Context, string) error {
 	f.notifiedFailed = true
 	return nil
 }
-func (f *fakeDisb) RepayVault(context.Context, string) error                  { return nil }
-func (f *fakeDisb) SetSettlementMethod(context.Context, string, string) error { return nil }
+func (f *fakeDisb) RepayVault(context.Context, string) error {
+	f.repays++
+	return nil
+}
+
 func (f *fakeDisb) IsDirectSettlement(context.Context, string) (bool, error) {
 	return f.direct, f.directErr
 }
@@ -88,7 +95,7 @@ func TestProcessYellowCardEvent_Table(t *testing.T) {
 		{"status expired (fiat)", "", yellowcard.StatusExpired, false, yellowcard.DisbursementFailed, false, true, true},
 		{"pending liquidity", "", yellowcard.StatusPendingLiquidity, false, "", false, false, true},
 		{"pending refund", "", yellowcard.StatusPendingRefund, false, yellowcard.DisbursementRefundPending, false, false, false},
-		{"refunded", "", yellowcard.StatusRefunded, false, yellowcard.DisbursementRefundReceived, false, false, false},
+		{"refunded", "", yellowcard.StatusRefunded, false, yellowcard.DisbursementRefundPending, false, false, false},
 		{"refund failed", "", yellowcard.StatusRefundFailed, false, yellowcard.DisbursementFailed, false, false, true},
 		{"processing", "", yellowcard.StatusProcessing, false, yellowcard.DisbursementProcessing, false, false, false},
 		{"pending settlement", "", yellowcard.StatusPendingSettlement, false, yellowcard.DisbursementDirectSubmitted, false, false, false},
@@ -205,4 +212,45 @@ func TestAlert_CarriesTheLoanResolvedFromTheSequence(t *testing.T) {
 	if got["loan_id"] != "loan-1" || got["loan_reference"] != "REF-1" {
 		t.Errorf("alert context = %v, want loan_id=loan-1 loan_reference=REF-1", got)
 	}
+}
+
+func TestProcessYellowCardEvent_PayoutState(t *testing.T) {
+	cases := []struct {
+		name       string
+		state      PayoutState
+		event      string
+		status     string
+		wantStatus string
+		alerts     int
+	}{
+		{"open failure applies", PayoutOpen, yellowcard.EventPaymentFailed, "", yellowcard.DisbursementFailed, 1},
+		{"replaced payout's failure is ignored", PayoutSuperseded, yellowcard.EventPaymentFailed, "", "", 0},
+		{"replaced payout's expiry is ignored", PayoutSuperseded, "", yellowcard.StatusExpired, "", 0},
+		{"replaced payout's refund is ignored", PayoutSuperseded, "", yellowcard.StatusRefunded, "", 0},
+		{"replaced payout completing alerts", PayoutSuperseded, yellowcard.EventPaymentComplete, "", "", 1},
+		{"closed loan being paid alerts", PayoutClosed, "", yellowcard.StatusComplete, "", 1},
+		{"closed loan's repeated failure is ignored", PayoutClosed, yellowcard.EventPaymentFailed, "", "", 0},
+		{"paid loan's late refund is ignored", PayoutPaid, "", yellowcard.StatusRefunded, "", 0},
+		{"paid loan's late failure is ignored", PayoutPaid, "", yellowcard.StatusRefundFailed, "", 0},
+		{"failure during creation alerts only", PayoutCreating, yellowcard.EventPaymentFailed, "", "", 1},
+		{"completion during creation applies", PayoutCreating, yellowcard.EventPaymentComplete, "", yellowcard.DisbursementComplete, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			disb, alerts := &fakeDisb{}, &fakeAlerts{}
+			svc := NewService(disb, alerts, nil, nil).WithYellowCardStore(&fakeYellowCardStore{state: tc.state})
+			require.NoError(t, svc.ProcessYellowCardEvent(context.Background(), yellowcard.WebhookEvent{
+				Event: tc.event, Status: tc.status, SequenceID: "seq-1", PaymentID: "pay-1",
+			}))
+			assert.Equal(t, tc.wantStatus, disb.last())
+			assert.Equal(t, tc.alerts, alerts.count)
+		})
+	}
+}
+
+func TestProcessYellowCardEvent_UnknownStateChangesNothing(t *testing.T) {
+	disb := &fakeDisb{}
+	svc := NewService(disb, nil, nil, nil).WithYellowCardStore(&fakeYellowCardStore{err: assert.AnError})
+	require.Error(t, svc.ProcessYellowCardEvent(context.Background(), yellowcard.WebhookEvent{Status: yellowcard.StatusFailed, SequenceID: "seq-1"}))
+	assert.Empty(t, disb.statuses)
 }

@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/background"
 	"github.com/Shamba-Records-Limited/microvault/pkg/contracts"
 	"github.com/Shamba-Records-Limited/microvault/pkg/models"
 	"github.com/Shamba-Records-Limited/microvault/pkg/notifications"
@@ -463,6 +464,7 @@ func formatLockDuration(until time.Time) string {
 // own timeout; the send is best-effort and its error dropped.
 func (s *Service) notifyAsync(ctx context.Context, send func(ctx context.Context) error) {
 	go func() {
+		defer background.Recover(ctx, "pin_notification")
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		_ = send(ctx)
