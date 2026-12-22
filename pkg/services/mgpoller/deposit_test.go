@@ -370,7 +370,7 @@ func TestDeposit_Completed_VaultFails_StaysFundsReceived(t *testing.T) {
 	assert.Contains(t, h.recorder.nextPolls, "loan-1", "must stay scheduled for reconciliation")
 }
 
-func TestDeposit_Completed_SettleRecordFails_AlertsLoudly(t *testing.T) {
+func TestDeposit_Completed_SettleRecordFails_RetriesTheRecord(t *testing.T) {
 	h := newTestDepositDriver(t)
 	h.recorder.settledErr = errors.New("db down")
 	h.srv.setTransactionJSON(depositTxJSON(stellaranchor.StatusCompleted, ""))
@@ -380,8 +380,22 @@ func TestDeposit_Completed_SettleRecordFails_AlertsLoudly(t *testing.T) {
 
 	assert.Equal(t, 1, h.vault.count())
 	assert.NotEmpty(t, h.alerts.calls, "chain moved but row did not — ops must know")
-	assert.NotContains(t, h.recorder.nextPolls, "loan-1",
-		"must not reschedule: another tick could repay a second time")
+	assert.Contains(t, h.recorder.nextPolls, "loan-1", "the repayer returns the landed repay, so the record is retried")
+}
+
+func TestDeposit_Completed_VaultLegPending_PollsAgain(t *testing.T) {
+	h := newTestDepositDriver(t)
+	h.vault.err = fmt.Errorf("repay_for: %w", ErrVaultLegPending)
+	h.srv.setTransactionJSON(depositTxJSON(stellaranchor.StatusCompleted, ""))
+	h.fetcher.recs = []RepaymentRecord{depositRec(h)}
+
+	h.driver.poll(context.Background())
+
+	assert.Contains(t, h.recorder.nextPolls, "loan-1")
+	assert.Empty(t, h.recorder.vaultAttempts, "an unconfirmed repay is not a failed attempt")
+	assert.Empty(t, h.recorder.failed, "not parked")
+	assert.Empty(t, h.recorder.settled)
+	assert.Empty(t, h.alerts.calls)
 }
 
 func TestDeposit_Completed_NoBorrowerAddress_WithholdsVaultLeg(t *testing.T) {

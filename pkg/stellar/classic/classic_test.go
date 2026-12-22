@@ -3,7 +3,9 @@ package classic
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/stellar/go-stellar-sdk/keypair"
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
@@ -477,4 +479,52 @@ func TestPaymentMemo(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestSendUSDCRecordsTheSignedPayment(t *testing.T) {
+	keys := stellartesting.NewTestKeys()
+	mock := func(envelope *string) *stellartesting.MockRPCClient {
+		m := stellartesting.NewMockRPCClient()
+		m.GetLedgerEntriesFunc = func(context.Context, protocol.GetLedgerEntriesRequest) (protocol.GetLedgerEntriesResponse, error) {
+			return protocol.GetLedgerEntriesResponse{Entries: []protocol.LedgerEntryResult{{}}}, nil
+		}
+		m.SendTransactionFunc = func(_ context.Context, req protocol.SendTransactionRequest) (protocol.SendTransactionResponse, error) {
+			*envelope = req.Transaction
+			return stellartesting.NewSendTransactionResponse().WithHash("h").Build(), nil
+		}
+		m.GetTransactionFunc = func(context.Context, protocol.GetTransactionRequest) (protocol.GetTransactionResponse, error) {
+			return stellartesting.NewGetTransactionResponse().WithStatus(protocol.TransactionStatusSuccess).Build(), nil
+		}
+		return m
+	}
+
+	t.Run("hook sees the hash of the submitted envelope", func(t *testing.T) {
+		var envelope, hooked string
+		_, err := newTestService(mock(&envelope)).SendUSDC(t.Context(), types.SendUSDCRequest{
+			Destination: keys.UserPublic, Amount: 1000000000,
+			OnSigned: func(_ context.Context, hash string, _ time.Time) error {
+				require.Empty(t, envelope, "hook must run before submission")
+				hooked = hash
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		generic, err := txnbuild.TransactionFromXDR(envelope)
+		require.NoError(t, err)
+		tx, ok := generic.Transaction()
+		require.True(t, ok)
+		want, err := tx.HashHex(stellartesting.TestNetworkPassphrase)
+		require.NoError(t, err)
+		assert.Equal(t, want, hooked)
+	})
+
+	t.Run("hook error aborts before submission", func(t *testing.T) {
+		var envelope string
+		_, err := newTestService(mock(&envelope)).SendUSDC(t.Context(), types.SendUSDCRequest{
+			Destination: keys.UserPublic, Amount: 1000000000,
+			OnSigned: func(context.Context, string, time.Time) error { return errors.New("db down") },
+		})
+		require.Error(t, err)
+		assert.Empty(t, envelope)
+	})
 }

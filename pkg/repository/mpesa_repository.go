@@ -76,8 +76,9 @@ type MpesaTransactionRepository interface {
 	// ListUnappliedConfirmed returns confirmed, loan-attributed observations
 	// not yet converted toward a loan's repayment progress — the paybill
 	// sweep's queue. Order is oldest first so a backlog drains in payment
-	// order rather than newest-first.
-	ListUnappliedConfirmed(ctx context.Context, limit int) ([]*models.MpesaTransaction, error)
+	// order rather than newest-first. after, when set, resumes past that row
+	// so rows the caller cannot apply yet do not hide the ones behind them.
+	ListUnappliedConfirmed(ctx context.Context, after *models.MpesaTransaction, limit int) ([]*models.MpesaTransaction, error)
 
 	// SetAppliedStroops records the converted figure for one observation.
 	// Idempotent to call twice with the same value; the sweep never calls it
@@ -285,12 +286,15 @@ func (r *mpesaTransactionRepository) confirmFromPull(ctx context.Context, tx *mo
 }
 
 // ListUnappliedConfirmed returns the paybill sweep's queue.
-func (r *mpesaTransactionRepository) ListUnappliedConfirmed(ctx context.Context, limit int) ([]*models.MpesaTransaction, error) {
+func (r *mpesaTransactionRepository) ListUnappliedConfirmed(ctx context.Context, after *models.MpesaTransaction, limit int) ([]*models.MpesaTransaction, error) {
 	var txs []*models.MpesaTransaction
-	result := r.db.WithContext(ctx).
+	q := r.db.WithContext(ctx).
 		Where("confirmed = true AND loan_id IS NOT NULL AND applied_stroops IS NULL AND source IN (?, ?)",
-			string(models.MpesaSourceC2BConfirmation), string(models.MpesaSourcePull)).
-		Order("trans_time ASC").
+			string(models.MpesaSourceC2BConfirmation), string(models.MpesaSourcePull))
+	if after != nil {
+		q = q.Where("(trans_time, id) > (?, ?)", after.TransTime, after.ID)
+	}
+	result := q.Order("trans_time ASC, id ASC").
 		Limit(limit).
 		Find(&txs)
 	if result.Error != nil {

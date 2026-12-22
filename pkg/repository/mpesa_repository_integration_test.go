@@ -125,3 +125,38 @@ func TestConfirmFromPull_CorrectsARowConfirmedMeanwhile(t *testing.T) {
 	assert.Equal(t, loanID, *got.LoanID)
 	assert.Equal(t, models.MpesaConfirmViaSTKQuery, *got.ConfirmedVia)
 }
+
+func TestListUnappliedConfirmed_ResumesPastEarlierRows(t *testing.T) {
+	repo, err := NewMpesaTransactionRepository(testDB)
+	require.NoError(t, err)
+	ctx := context.Background()
+	loanID := uuid.NewString()
+	at := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+	var want []string
+	for i, offset := range []time.Duration{0, 0, time.Second} {
+		row := pullRow(uuid.NewString()[:12], int64(1_000+i), &loanID)
+		row.TransTime = at.Add(offset)
+		require.NoError(t, repo.UpsertFromPull(ctx, row))
+		got, err := repo.GetByTransID(ctx, row.TransID)
+		require.NoError(t, err)
+		want = append(want, got.ID)
+	}
+
+	var seen []string
+	var after *models.MpesaTransaction
+	for range 1_000 {
+		page, err := repo.ListUnappliedConfirmed(ctx, after, 2)
+		require.NoError(t, err)
+		for _, tx := range page {
+			if tx.LoanID != nil && *tx.LoanID == loanID {
+				seen = append(seen, tx.ID)
+			}
+		}
+		if len(page) < 2 {
+			break
+		}
+		after = page[len(page)-1]
+	}
+	assert.ElementsMatch(t, want, seen, "every row is read once across pages")
+	assert.Len(t, seen, 3)
+}

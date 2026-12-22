@@ -42,6 +42,12 @@ var _ offramp.TreasuryTransfer = (*StellarTreasuryTransfer)(nil)
 
 // SendUSDC sends USDC from the treasury wallet to a destination address.
 func (t *StellarTreasuryTransfer) SendUSDC(ctx context.Context, destination string, memo offramp.Memo, amount int64) (string, error) {
+	return t.SendUSDCSigned(ctx, destination, memo, amount, nil)
+}
+
+// SendUSDCSigned is SendUSDC with onSigned run between signing and
+// submission.
+func (t *StellarTreasuryTransfer) SendUSDCSigned(ctx context.Context, destination string, memo offramp.Memo, amount int64, onSigned types.SignedHook) (string, error) {
 	t.logger.InfoContext(ctx, "initiating treasury USDC transfer",
 		"destination", destination,
 		"memo", memo.Value,
@@ -55,6 +61,7 @@ func (t *StellarTreasuryTransfer) SendUSDC(ctx context.Context, destination stri
 		Memo:        memo.Value,
 		MemoType:    string(memo.Type),
 		Amount:      amount,
+		OnSigned:    onSigned,
 	})
 	if err != nil {
 		return "", oops.In(pkgErrors.DomainStellarClassic).Tags("treasury").

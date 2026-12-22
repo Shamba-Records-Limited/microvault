@@ -279,6 +279,10 @@ const (
 	// resolved yet.
 	CodeRepaymentInFlight = "repayment_in_flight"
 
+	// CodeRepaymentSettled is a vault leg asked for a repayment that is
+	// already settled.
+	CodeRepaymentSettled = "repayment_settled"
+
 	// CodeQuoteFailed is a payoff that could not be computed — vault index or
 	// FX unavailable. The quote hard-fails rather than serving a stale figure.
 	CodeQuoteFailed = "quote_failed"
