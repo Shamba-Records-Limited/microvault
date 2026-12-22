@@ -1243,7 +1243,6 @@ func TestPoller_Refunded_NoRefundsObject_CeilingDisabled(t *testing.T) {
 func (d *fakeDisbursement) RecordDisbursementCompletion(context.Context, string, contracts.CompletionFinancials) error {
 	return nil
 }
-func (d *fakeDisbursement) SetSettlementMethod(context.Context, string, string) error { return nil }
 func (d *fakeDisbursement) IsDirectSettlement(context.Context, string) (bool, error) {
 	return false, nil
 }

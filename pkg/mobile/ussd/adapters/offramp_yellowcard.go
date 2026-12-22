@@ -247,7 +247,7 @@ func (a *YellowCardOffRampAdapter) Initiate(ctx context.Context, req offramp.Req
 				"loan_id", req.LoanID,
 				"error", err,
 			)
-			params.idempotencyKey = idempotencyKey + "_fiat"
+			params.idempotencyKey = idempotencyKey + yellowcard.FiatRetrySuffix
 			return a.tryFiatDisbursement(ctx, params)
 		}
 		a.logger.InfoContext(ctx, "direct settlement succeeded",

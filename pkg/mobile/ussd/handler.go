@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
+	"github.com/Shamba-Records-Limited/microvault/pkg/background"
 	"github.com/Shamba-Records-Limited/microvault/pkg/logging"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/contracts"
@@ -956,6 +957,7 @@ func (h *USSDHandler) completeRegistration(ctx context.Context, session *Session
 // cancelled the moment the handler returns).
 func (h *USSDHandler) notifyAsync(ctx context.Context, send func(ctx context.Context) error) {
 	go func() {
+		defer background.Recover(ctx, "ussd_notification")
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 		defer cancel()
 		if err := send(ctx); err != nil {
@@ -1409,6 +1411,7 @@ func (h *USSDHandler) submitLoan(ctx context.Context, session *Session) (string,
 		slog.WarnContext(ctx, "submitLoan: accepted disclosure unreadable, loan proceeds without it", slog.String("user_id", session.UserID), slog.Any("error", err))
 	}
 	go func() {
+		defer background.Recover(ctx, "loan_request")
 		// Detached so the pipeline isn't cancelled when the USSD request
 		// context expires.
 		bgCtx := context.WithoutCancel(ctx)

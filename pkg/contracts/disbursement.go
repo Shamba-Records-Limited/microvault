@@ -23,11 +23,6 @@ type DisbursementUpdater interface {
 	// completed payment: the delivered local amount and the fees.
 	RecordDisbursementCompletion(ctx context.Context, sequenceID string, fin CompletionFinancials) error
 
-	// SetSettlementMethod updates the loan's settlement method. The refund
-	// poller calls it when a direct-mode disbursement fails over to fiat, so
-	// the eventual completion triggers the vault repay branch.
-	SetSettlementMethod(ctx context.Context, sequenceID, method string) error
-
 	// IsDirectSettlement reports whether the loan was disbursed via direct
 	// settlement, which decides whether a failed payout waits for a refund.
 	IsDirectSettlement(ctx context.Context, sequenceID string) (bool, error)

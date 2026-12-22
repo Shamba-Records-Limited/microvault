@@ -84,7 +84,7 @@ var _ WebhookEventHandler = (*Service)(nil)
 //	DISBURSEMENT.COMPLETE / PAYMENT.COMPLETE / SEND.COMPLETE to DisbursementComplete + notify user
 //	DISBURSEMENT.FAILED / PAYMENT.FAILED / SEND.FAILED to if direct: DisbursementRefundPending; if fiat: DisbursementFailed + alert ops
 //	PENDING_LIQUIDITY to alert ops (YC balance low, auto-retries for 2hrs)
-//	REFUNDED to DisbursementRefundReceived (RefundPoller handles fiat failover)
+//	REFUNDED to DisbursementRefundPending (RefundPoller handles fiat failover)
 //	REFUND_FAILED to DisbursementFailed + alert ops
 //	EXPIRED / CANCELLED to treat as FAILED
 //	PROCESSING / PENDING / PROCESS to DisbursementProcessing
@@ -99,6 +99,10 @@ func (s *Service) ProcessYellowCardEvent(ctx context.Context, event yellowcard.W
 		attrs = append(attrs, slog.String("error_code", event.ErrorCode))
 	}
 	slog.InfoContext(ctx, "yellowcard webhook received", attrs...)
+
+	if apply, err := s.shouldApply(ctx, event); err != nil || !apply {
+		return err
+	}
 
 	// YC's webhook payload doesn't carry directSettlement; derive it from the
 	// loan record. Look up lazily — only failed events branch on it.
@@ -131,9 +135,6 @@ func (s *Service) ProcessYellowCardEvent(ctx context.Context, event yellowcard.W
 // from a payment lookup (delivered amount + service/partner fees), and notifies
 // the borrower.
 func (s *Service) handleComplete(ctx context.Context, seqID, paymentID string) error {
-	if settled, err := s.settledAlready(ctx, seqID); err != nil || settled {
-		return err
-	}
 	if err := s.disbursements.UpdateDisbursementStatus(ctx, seqID, yellowcard.DisbursementComplete); err != nil {
 		return webhookErr("update_status").With("target_status", "complete").
 			Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not write the disbursement status")
@@ -166,6 +167,65 @@ func (s *Service) recordCompletionFinancials(ctx context.Context, seqID, payment
 	}
 }
 
+// shouldApply reports whether event may still change the loan. A payout that
+// was replaced or finished is left alone, and a completion for one means the
+// borrower was paid against a loan that does not expect it, so ops are told.
+// A failure while the payout is still being created belongs to an attempt the
+// creator is already handling.
+func (s *Service) shouldApply(ctx context.Context, event yellowcard.WebhookEvent) (bool, error) {
+	if s.yellowCardStore == nil {
+		settled, err := s.settledAlready(ctx, event.SequenceID)
+		return !settled, err
+	}
+	state, err := s.yellowCardStore.YellowCardPayoutState(ctx, event.SequenceID)
+	if err != nil {
+		return false, webhookErr("payout_state").With(pkgErrors.AttrSequenceID, event.SequenceID).
+			Code(pkgErrors.CodeLoanLoadFailed).Wrapf(err, "could not read the payout state")
+	}
+	switch state {
+	case PayoutOpen:
+		return true, nil
+	case PayoutPaid:
+		slog.InfoContext(ctx, "yellowcard outcome already applied")
+		return false, nil
+	case PayoutSuperseded, PayoutClosed:
+		if isCompletion(event) {
+			s.alertOps(ctx, event.SequenceID, "YellowCard Paid An Inactive Payout",
+				fmt.Sprintf("Payment %s (seq: %s) completed, but it was replaced or its loan is closed. The borrower may hold money no loan accounts for.", event.PaymentID, event.SequenceID))
+			return false, nil
+		}
+		slog.WarnContext(ctx, "yellowcard event ignored for a replaced or closed payout")
+		return false, nil
+	case PayoutCreating:
+		if isFailure(event) {
+			s.alertOps(ctx, event.SequenceID, "YellowCard Payment Failed During Creation",
+				fmt.Sprintf("Payment %s (seq: %s) failed while the payout was still being created. The loan was left as is; check that it moves on.", event.PaymentID, event.SequenceID))
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func isCompletion(e yellowcard.WebhookEvent) bool {
+	switch e.Event {
+	case yellowcard.EventDisbursementComplete, yellowcard.EventPaymentComplete, yellowcard.EventSendComplete:
+		return true
+	}
+	return e.Status == yellowcard.StatusComplete
+}
+
+func isFailure(e yellowcard.WebhookEvent) bool {
+	switch e.Event {
+	case yellowcard.EventDisbursementFailed, yellowcard.EventPaymentFailed, yellowcard.EventSendFailed:
+		return true
+	}
+	switch e.Status {
+	case yellowcard.StatusFailed, yellowcard.StatusExpired, yellowcard.StatusCancelled:
+		return true
+	}
+	return false
+}
+
 // settledAlready reports whether the disbursement already has its final
 // outcome, so a repeated webhook or a reconciler pass does not apply it, and
 // notify the borrower, twice. Without a checker every event is applied.
@@ -186,9 +246,6 @@ func (s *Service) settledAlready(ctx context.Context, seqID string) (bool, error
 
 // handleFailedEvent processes FAILED events with mode-specific logic.
 func (s *Service) handleFailedEvent(ctx context.Context, seqID, paymentID, status string, isDirect bool) error {
-	if settled, err := s.settledAlready(ctx, seqID); err != nil || settled {
-		return err
-	}
 	if isDirect {
 		// Direct settlement failed after USDC was sent to YC will refund crypto.
 		// Set to refund_pending; RefundPoller will detect the refund and trigger fiat failover.
@@ -234,17 +291,11 @@ func (s *Service) handleByStatus(ctx context.Context, seqID, paymentID, status s
 		s.alertOps(ctx, seqID, "YellowCard Pending Liquidity",
 			fmt.Sprintf("Payment %s (seq: %s) is pending liquidity. YC will auto-retry.", paymentID, seqID))
 
-	case yellowcard.StatusPendingRefund, yellowcard.StatusRefundProcessing:
-		// Crypto refund in progress — RefundPoller handles this.
+	case yellowcard.StatusPendingRefund, yellowcard.StatusRefundProcessing, yellowcard.StatusRefunded:
+		// The loan stays open until the RefundPoller sees the refund and either
+		// retries in fiat or fails it.
 		if err := s.disbursements.UpdateDisbursementStatus(ctx, seqID, yellowcard.DisbursementRefundPending); err != nil {
 			return webhookErr("update_status").With("target_status", "refund_pending").
-				Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not write the disbursement status")
-		}
-
-	case yellowcard.StatusRefunded:
-		// Crypto has been refunded. RefundPoller will detect this and trigger fiat failover.
-		if err := s.disbursements.UpdateDisbursementStatus(ctx, seqID, yellowcard.DisbursementRefundReceived); err != nil {
-			return webhookErr("update_status").With("target_status", "refund_received").
 				Code(pkgErrors.CodeStateWriteFailed).Wrapf(err, "could not write the disbursement status")
 		}
 

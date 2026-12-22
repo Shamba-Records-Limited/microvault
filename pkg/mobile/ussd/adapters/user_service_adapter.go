@@ -13,6 +13,7 @@ import (
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/account"
 	"github.com/Shamba-Records-Limited/microvault/pkg/alerts"
+	"github.com/Shamba-Records-Limited/microvault/pkg/background"
 	"github.com/Shamba-Records-Limited/microvault/pkg/mobile/ussd"
 	"github.com/Shamba-Records-Limited/microvault/pkg/models"
 	"github.com/Shamba-Records-Limited/microvault/pkg/stellar"
@@ -351,6 +352,7 @@ func (a *UserServiceAdapter) confirmChainStatus(ctx context.Context, address str
 // outcome on accounts.chain_status so a failure is queryable rather than
 // log-only.
 func (a *UserServiceAdapter) createSponsoredAccountAsync(ctx context.Context, userID, accountID string, req stellar.CreateAccountRequest) {
+	defer background.Recover(ctx, "sponsored_account")
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
 

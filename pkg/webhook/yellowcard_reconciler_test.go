@@ -13,6 +13,7 @@ import (
 )
 
 type fakeYellowCardStore struct {
+	state    PayoutState
 	inFlight []YellowCardInFlight
 	cutoffs  []time.Time
 	err      error
@@ -23,8 +24,15 @@ func (f *fakeYellowCardStore) InFlightYellowCardPayouts(_ context.Context, cutof
 	return f.inFlight, f.err
 }
 
+func (f *fakeYellowCardStore) YellowCardPayoutState(context.Context, string) (PayoutState, error) {
+	return f.state, f.err
+}
+
 func ycReconciler(disb *fakeDisb, payments *fakePayments, settled bool, store *fakeYellowCardStore) (*YellowCardReconciler, *fakeAlerts) {
 	alerts := &fakeAlerts{}
+	if settled {
+		store.state = PayoutPaid
+	}
 	svc := NewService(disb, alerts, nil, payments).WithSettlement(fakeSettlement{settled: settled}).WithYellowCardStore(store)
 	r := NewYellowCardReconciler(svc, YellowCardReconcilerConfig{})
 	r.now = func() time.Time { return time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC) }

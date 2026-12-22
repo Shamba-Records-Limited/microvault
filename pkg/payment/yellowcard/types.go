@@ -523,3 +523,7 @@ const (
 	CryptoNetworkERC20     = "ERC20"
 	CryptoNetworkLightning = "LIGHTNING"
 )
+
+// FiatRetrySuffix is appended to a direct payout's sequence id to name the
+// fiat payout that replaces it.
+const FiatRetrySuffix = "_fiat"

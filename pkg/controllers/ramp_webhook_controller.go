@@ -6,6 +6,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"github.com/Shamba-Records-Limited/microvault/pkg/background"
 	"github.com/Shamba-Records-Limited/microvault/pkg/middleware"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/chipper"
 	"github.com/Shamba-Records-Limited/microvault/pkg/payment/fonbnk"
@@ -72,11 +73,12 @@ func (ctrl *ChipperWebhookController) Handle(c fiber.Ctx) error {
 	}
 
 	ctx := context.WithoutCancel(c.Context())
-	go func(ev chipper.Event) {
+	ev := *event
+	background.Go(ctx, "chipper_webhook", func(ctx context.Context) {
 		if err := ctrl.handler.ProcessChipperEvent(ctx, ev); err != nil {
 			slog.ErrorContext(ctx, "chipper webhook: failed to process event", slog.String("event", ev.Event), slog.Any("error", err))
 		}
-	}(*event)
+	})
 
 	return c.SendString("ok")
 }
@@ -121,11 +123,12 @@ func (ctrl *FonbnkWebhookController) Handle(c fiber.Ctx) error {
 	}
 
 	ctx := context.WithoutCancel(c.Context())
-	go func(ev fonbnk.WebhookEvent) {
+	ev := *event
+	background.Go(ctx, "fonbnk_webhook", func(ctx context.Context) {
 		if err := ctrl.handler.ProcessFonbnkEvent(ctx, ev); err != nil {
 			slog.ErrorContext(ctx, "fonbnk webhook: failed to process event", slog.String("order_id", ev.Data.Order.ID), slog.Any("error", err))
 		}
-	}(*event)
+	})
 
 	return c.SendString("ok")
 }
