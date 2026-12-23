@@ -508,9 +508,9 @@ const (
 // ScreeningProviderNames are the accepted COMPLIANCE_SCREENING_PROVIDERS values.
 var ScreeningProviderNames = []string{ScreeningElliptic, ScreeningMerkle, ScreeningDidit}
 
-// screeningProviders reads COMPLIANCE_SCREENING_PROVIDERS and checks each
-// selected provider has its credentials.
-func screeningProviders(c *ComplianceConfig) ([]string, error) {
+// screeningProviders reads COMPLIANCE_SCREENING_PROVIDERS. Credentials are
+// checked by ValidateScreening where screening runs.
+func screeningProviders() ([]string, error) {
 	names := splitEnv("COMPLIANCE_SCREENING_PROVIDERS", ",")
 	if len(names) == 0 {
 		return []string{ScreeningElliptic}, nil
@@ -526,19 +526,27 @@ func screeningProviders(c *ComplianceConfig) ([]string, error) {
 			continue
 		}
 		seen[n] = true
-		switch n {
-		case ScreeningMerkle:
-			if c.MerkleAPIKey == "" {
-				return nil, fmt.Errorf("COMPLIANCE_SCREENING_PROVIDERS selects merkle but MERKLE_API_KEY is not set")
-			}
-		case ScreeningDidit:
-			if c.DiditAPIKey == "" {
-				return nil, fmt.Errorf("COMPLIANCE_SCREENING_PROVIDERS selects didit but DIDIT_API_KEY is not set")
-			}
-		}
 		out = append(out, n)
 	}
 	return out, nil
+}
+
+// ValidateScreening checks each provider in ScreeningProviders has its
+// credentials.
+func (c ComplianceConfig) ValidateScreening() error {
+	for _, n := range c.ScreeningProviders {
+		switch n {
+		case ScreeningMerkle:
+			if c.MerkleAPIKey == "" {
+				return fmt.Errorf("COMPLIANCE_SCREENING_PROVIDERS selects merkle but MERKLE_API_KEY is not set")
+			}
+		case ScreeningDidit:
+			if c.DiditAPIKey == "" {
+				return fmt.Errorf("COMPLIANCE_SCREENING_PROVIDERS selects didit but DIDIT_API_KEY is not set")
+			}
+		}
+	}
+	return nil
 }
 
 func levelInRange(key string, v, lo, hi int) error {
@@ -1384,7 +1392,7 @@ func NewWith(getenv func(string) string) (*Config, error) {
 		}
 		*f.dst = v
 	}
-	if screening.ScreeningProviders, err = screeningProviders(&screening); err != nil {
+	if screening.ScreeningProviders, err = screeningProviders(); err != nil {
 		return nil, err
 	}
 
