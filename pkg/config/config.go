@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -148,13 +149,53 @@ type PostgresConfig struct {
 	Port     string
 	SSLMode  string
 	TimeZone string
+	// MigrateUser and MigratePassword, from DB_MIGRATE_USER and
+	// DB_MIGRATE_PASSWORD, are the schema owner's login. Unset, migrations
+	// use User and Password.
+	MigrateUser     string
+	MigratePassword string
 }
 
 // DSN returns the connection string for Postgres.
 func (c *PostgresConfig) DSN() string {
 	return fmt.Sprintf("host=%s user=%s password=%s dbname=%s port=%s sslmode=%s TimeZone=%s",
-		c.Host, c.User, c.Password, c.DBName, c.Port, c.SSLMode, c.TimeZone,
+		dsnValue(c.Host), dsnValue(c.User), dsnValue(c.Password), dsnValue(c.DBName),
+		dsnValue(c.Port), dsnValue(c.SSLMode), dsnValue(c.TimeZone),
 	)
+}
+
+// ForMigrations returns c with the schema owner's login when one is set.
+func (c PostgresConfig) ForMigrations() PostgresConfig {
+	if c.MigrateUser != "" {
+		c.User, c.Password = c.MigrateUser, c.MigratePassword
+	}
+	c.MigrateUser, c.MigratePassword = "", ""
+	return c
+}
+
+// MigrationURL returns the golang-migrate URL for c, recording versions in
+// table when it is not empty.
+func (c *PostgresConfig) MigrationURL(table string) string {
+	q := url.Values{}
+	q.Set("sslmode", c.SSLMode)
+	if table != "" {
+		q.Set("x-migrations-table", table)
+	}
+	u := url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(c.User, c.Password),
+		Host:     net.JoinHostPort(c.Host, c.Port),
+		Path:     "/" + c.DBName,
+		RawQuery: q.Encode(),
+	}
+	return u.String()
+}
+
+func dsnValue(v string) string {
+	if v != "" && !strings.ContainsAny(v, ` '\`) {
+		return v
+	}
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(v) + "'"
 }
 
 // RedisConfig holds all Redis-related configuration.
@@ -825,7 +866,7 @@ func NewWith(getenv func(string) string) (*Config, error) {
 
 	dbHost := os.Getenv("DB_HOST")
 	dbUser := os.Getenv("DB_USER")
-	dbPassword := os.Getenv("DB_PASSWORD")
+	dbPassword := getenv("DB_PASSWORD")
 	dbName := os.Getenv("DB_NAME")
 	dbPort := os.Getenv("DB_PORT")
 	dbSSLMode := os.Getenv("DB_SSL_MODE")
@@ -833,7 +874,7 @@ func NewWith(getenv func(string) string) (*Config, error) {
 
 	redisHost := os.Getenv("REDIS_HOST")
 	redisPort := os.Getenv("REDIS_PORT")
-	redisPassword := os.Getenv("REDIS_PASSWORD")
+	redisPassword := getenv("REDIS_PASSWORD")
 
 	stellarRpcURL := os.Getenv("STELLAR_RPC_URL")
 
@@ -1148,6 +1189,11 @@ func NewWith(getenv func(string) string) (*Config, error) {
 		"USSD_DIAL_STRING":          ussdDialString,
 	}
 
+	if migrateUser := os.Getenv("DB_MIGRATE_USER"); migrateUser != "" {
+		delete(required, "DB_PASSWORD")
+		required["DB_MIGRATE_PASSWORD"] = getenv("DB_MIGRATE_PASSWORD")
+	}
+
 	if keysCfg.Source == KeySourceEnv {
 		required["TREASURY_SECRET_KEY"] = treasurySecretKey
 		required["SERVER_SECRET_KEY"] = serverSecretKey
@@ -1404,13 +1450,15 @@ func NewWith(getenv func(string) string) (*Config, error) {
 	// Return the populated config struct
 	return &Config{
 		Postgres: PostgresConfig{
-			Host:     dbHost,
-			User:     dbUser,
-			Password: dbPassword,
-			DBName:   dbName,
-			Port:     dbPort,
-			SSLMode:  dbSSLMode,
-			TimeZone: dbTimeZone,
+			Host:            dbHost,
+			User:            dbUser,
+			Password:        dbPassword,
+			DBName:          dbName,
+			Port:            dbPort,
+			SSLMode:         dbSSLMode,
+			TimeZone:        dbTimeZone,
+			MigrateUser:     os.Getenv("DB_MIGRATE_USER"),
+			MigratePassword: getenv("DB_MIGRATE_PASSWORD"),
 		},
 		Redis: RedisConfig{
 			Host:           redisHost,
@@ -1631,7 +1679,7 @@ func NewWith(getenv func(string) string) (*Config, error) {
 		Attestation: AttestationConfig{
 			Provider:              strings.ToLower(strings.TrimSpace(os.Getenv("ATTESTATION_PROVIDER"))),
 			AllowMainnet:          attestationAllowMainnet,
-			RefKey:                os.Getenv("ATTESTATION_REF_KEY"),
+			RefKey:                getenv("ATTESTATION_REF_KEY"),
 			NiriumAuditURL:        os.Getenv("NIRIUM_AUDIT_URL"),
 			NiriumRecordSecretKey: os.Getenv("NIRIUM_RECORD_SECRET_KEY"),
 		},

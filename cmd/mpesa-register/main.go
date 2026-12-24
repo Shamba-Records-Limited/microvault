@@ -31,7 +31,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	boot, err := secrets.Boot(context.Background(), secrets.Request{secrets.Mpesa: secrets.Required})
+	boot, err := secrets.Boot(context.Background(), secrets.Request{secrets.Mpesa: secrets.Required, secrets.Database: secrets.Required})
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
