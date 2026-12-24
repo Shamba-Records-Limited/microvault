@@ -32,25 +32,30 @@ const (
 	Elliptic       Path = "elliptic"
 	Merkle         Path = "merkle"
 	Dub            Path = "dub"
+	Database       Path = "database"
+	// DatabaseMigrate holds the schema owner's password, for migrations only.
+	DatabaseMigrate Path = "database-migrate"
 )
 
 // fields are the variables each entry holds. A field's name is the
 // environment variable it replaces.
 var fields = map[Path][]string{
-	Platform:       {"JWT_SECRET", "USSD_CALLBACK_TOKEN", "SMS_CALLBACK_TOKEN"},
+	Platform:       {"JWT_SECRET", "USSD_CALLBACK_TOKEN", "SMS_CALLBACK_TOKEN", "ATTESTATION_REF_KEY"},
 	AfricasTalking: {"AT_API_KEY"},
 	MobileSasa:     {"MOBILESASA_API_TOKEN", "MOBILESASA_WEBHOOK_SECRET"},
 	Mpesa: {"MPESA_CONSUMER_KEY", "MPESA_CONSUMER_SECRET", "MPESA_PASSKEY", "MPESA_INITIATOR_PASSWORD",
 		"MPESA_CALLBACK_SLUG", "MPESA_HAKIKISHA_PASSWORD", "MPESA_HAKIKISHA_SIGNING_KEY"},
-	Airtel:     {"AIRTEL_CLIENT_SECRET", "AIRTEL_CALLBACK_HMAC_KEY", "AIRTEL_CALLBACK_SLUG"},
-	YellowCard: {"YELLOW_CARD_PUBLIC_KEY", "YELLOW_CARD_SECRET_KEY"},
-	Chipper:    {"CHIPPER_API_KEY", "CHIPPER_WEBHOOK_SECRET"},
-	Fonbnk:     {"FONBNK_CLIENT_SECRET", "FONBNK_WEBHOOK_SECRET"},
-	MoneyGram:  {"MONEYGRAM_CLIENT_SECRET"},
-	Didit:      {"DIDIT_API_KEY", "DIDIT_WEBHOOK_SECRET"},
-	Elliptic:   {"ELLIPTIC_API_KEY", "ELLIPTIC_API_SECRET"},
-	Merkle:     {"MERKLE_API_KEY", "MERKLE_WEBHOOK_SECRET"},
-	Dub:        {"DUB_API_KEY"},
+	Airtel:          {"AIRTEL_CLIENT_SECRET", "AIRTEL_CALLBACK_HMAC_KEY", "AIRTEL_CALLBACK_SLUG"},
+	YellowCard:      {"YELLOW_CARD_PUBLIC_KEY", "YELLOW_CARD_SECRET_KEY"},
+	Chipper:         {"CHIPPER_API_KEY", "CHIPPER_WEBHOOK_SECRET"},
+	Fonbnk:          {"FONBNK_CLIENT_SECRET", "FONBNK_WEBHOOK_SECRET"},
+	MoneyGram:       {"MONEYGRAM_CLIENT_SECRET"},
+	Didit:           {"DIDIT_API_KEY", "DIDIT_WEBHOOK_SECRET"},
+	Elliptic:        {"ELLIPTIC_API_KEY", "ELLIPTIC_API_SECRET"},
+	Merkle:          {"MERKLE_API_KEY", "MERKLE_WEBHOOK_SECRET"},
+	Dub:             {"DUB_API_KEY"},
+	Database:        {"DB_PASSWORD", "REDIS_PASSWORD"},
+	DatabaseMigrate: {"DB_MIGRATE_PASSWORD"},
 }
 
 // Register adds an entry and the variables it holds. Call it from an init
@@ -96,6 +101,15 @@ const (
 // Request maps each entry a process reads to what it needs from it. Entries
 // not listed are not touched.
 type Request map[Path]Use
+
+// MigrationRequest is the request of a process that runs migrations: the
+// schema owner's password when DB_MIGRATE_USER is set, the app's otherwise.
+func MigrationRequest() Request {
+	if os.Getenv("DB_MIGRATE_USER") != "" {
+		return Request{DatabaseMigrate: Required}
+	}
+	return Request{Database: Required}
+}
 
 // Secret sources, from SECRET_SOURCE.
 const (

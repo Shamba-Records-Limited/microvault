@@ -2,7 +2,8 @@
 # Checks a running openbao service the way an app uses it:
 #   check-deployment.sh <container> <network> <role-id> <secret-id> <key>... [-- <kv-path>...]
 # The keys must already be imported and the KV paths written; the role must
-# be able to sign with each key and read each path, and no other path.
+# be able to sign with each key and read each path, and no other path. A
+# role may have no keys.
 # Creates and changes nothing.
 set -eu
 
@@ -22,7 +23,7 @@ IMAGE=$(docker inspect "$CONTAINER" --format '{{.Config.Image}}')
 CA=$(docker exec "$CONTAINER" cat /openbao/tls/ca.crt)
 # shellcheck disable=SC2086
 set -- $KEYS
-FIRST=$1
+FIRST=${1:-treasury}
 failures=0
 
 bao_net() {

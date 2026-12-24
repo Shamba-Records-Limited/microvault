@@ -212,20 +212,28 @@ func setConfigEnv(t *testing.T) {
 	}
 }
 
-func TestBootWithoutSecretsNeedsNoOpenBao(t *testing.T) {
+func TestLoadWithoutRequestNeedsNoOpenBao(t *testing.T) {
 	clearSecretEnv(t)
-	setConfigEnv(t)
-	t.Setenv("SECRET_SOURCE", "openbao")
-	t.Setenv("OPENBAO_ROLE_ID", "")
-	t.Setenv("OPENBAO_SECRET_ID", "")
-	b, err := Boot(context.Background(), nil)
+	s, err := Load(context.Background(), nil, DefaultMount, nil)
 	require.NoError(t, err)
-	assert.Nil(t, b.OpenBao)
-	assert.Empty(t, b.Config.Auth.JWTSecret)
+	assert.Empty(t, s.Getenv("JWT_SECRET"))
+	assert.True(t, s.FromOpenBao())
 
 	t.Setenv("JWT_SECRET", "left behind")
-	_, err = Boot(context.Background(), nil)
+	_, err = Load(context.Background(), nil, DefaultMount, nil)
 	require.Error(t, err, "the environment check still applies")
+}
+
+func TestDatabaseSecretsAreGuarded(t *testing.T) {
+	for _, name := range []string{"DB_PASSWORD", "REDIS_PASSWORD", "DB_MIGRATE_PASSWORD", "ATTESTATION_REF_KEY"} {
+		t.Run(name, func(t *testing.T) {
+			clearSecretEnv(t)
+			t.Setenv(name, "left behind")
+			_, err := Load(context.Background(), nil, DefaultMount, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), name)
+		})
+	}
 }
 
 func TestFromEnv(t *testing.T) {

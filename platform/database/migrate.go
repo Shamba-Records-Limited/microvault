@@ -14,15 +14,7 @@ import (
 
 // RunMigrations executes all pending database migrations
 func RunMigrations(cfg *config.PostgresConfig) error {
-	dbURL := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=%s",
-		cfg.User,
-		cfg.Password,
-		cfg.Host,
-		cfg.Port,
-		cfg.DBName,
-		cfg.SSLMode,
-	)
+	dbURL := cfg.MigrationURL("")
 
 	source, err := iofs.New(Migrations, "migrations")
 	if err != nil {
@@ -59,15 +51,7 @@ func RunMigrations(cfg *config.PostgresConfig) error {
 
 // RollbackMigration rolls back the last migration
 func RollbackMigration(cfg *config.PostgresConfig) error {
-	dbURL := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=%s",
-		cfg.User,
-		cfg.Password,
-		cfg.Host,
-		cfg.Port,
-		cfg.DBName,
-		cfg.SSLMode,
-	)
+	dbURL := cfg.MigrationURL("")
 
 	source, err := iofs.New(Migrations, "migrations")
 	if err != nil {
@@ -104,15 +88,7 @@ func RollbackMigration(cfg *config.PostgresConfig) error {
 
 // MigrationVersion returns the current migration version
 func MigrationVersion(cfg *config.PostgresConfig) (uint, bool, error) {
-	dbURL := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=%s",
-		cfg.User,
-		cfg.Password,
-		cfg.Host,
-		cfg.Port,
-		cfg.DBName,
-		cfg.SSLMode,
-	)
+	dbURL := cfg.MigrationURL("")
 
 	source, err := iofs.New(Migrations, "migrations")
 	if err != nil {
@@ -144,15 +120,7 @@ func MigrationVersion(cfg *config.PostgresConfig) (uint, bool, error) {
 // ForceMigrationVersion sets the migration version without running migrations
 // Use with caution - this is for fixing dirty state issues
 func ForceMigrationVersion(cfg *config.PostgresConfig, version int) error {
-	dbURL := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=%s",
-		cfg.User,
-		cfg.Password,
-		cfg.Host,
-		cfg.Port,
-		cfg.DBName,
-		cfg.SSLMode,
-	)
+	dbURL := cfg.MigrationURL("")
 
 	source, err := iofs.New(Migrations, "migrations")
 	if err != nil {

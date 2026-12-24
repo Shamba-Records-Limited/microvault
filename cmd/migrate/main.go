@@ -24,11 +24,12 @@ func main() {
 	}
 
 	// Load configuration
-	boot, err := secrets.Boot(context.Background(), nil)
+	boot, err := secrets.Boot(context.Background(), secrets.MigrationRequest())
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
 	cfg := boot.Config
+	pg := cfg.Postgres.ForMigrations()
 
 	command := os.Args[1]
 
@@ -36,7 +37,7 @@ func main() {
 	case "up":
 		// Run all pending migrations
 		slog.Info("Running database migrations")
-		if err := database.RunMigrations(&cfg.Postgres); err != nil {
+		if err := database.RunMigrations(&pg); err != nil {
 			log.Fatalf("Migration failed: %v", err)
 		}
 		slog.Info("Migrations completed successfully")
@@ -44,14 +45,14 @@ func main() {
 	case "down":
 		// Rollback last migration
 		slog.Info("Rolling back last migration")
-		if err := database.RollbackMigration(&cfg.Postgres); err != nil {
+		if err := database.RollbackMigration(&pg); err != nil {
 			log.Fatalf("Rollback failed: %v", err)
 		}
 		slog.Info("Rollback completed successfully")
 
 	case "version":
 		// Show current migration version
-		version, dirty, err := database.MigrationVersion(&cfg.Postgres)
+		version, dirty, err := database.MigrationVersion(&pg)
 		if err != nil {
 			log.Fatalf("Failed to get migration version: %v", err)
 		}
@@ -71,7 +72,7 @@ func main() {
 			log.Fatalf("Invalid version number: %v", err)
 		}
 		slog.Info("forcing migration version", slog.Int("version", version))
-		if err := database.ForceMigrationVersion(&cfg.Postgres, version); err != nil {
+		if err := database.ForceMigrationVersion(&pg, version); err != nil {
 			log.Fatalf("Force migration failed: %v", err)
 		}
 		slog.Info("Force migration completed successfully")

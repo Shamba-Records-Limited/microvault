@@ -36,7 +36,7 @@ func main() {
 	confirm := flag.Bool("confirm", false, "submit allow_depositor for every address found unallowlisted")
 	flag.Parse()
 
-	boot, err := secrets.Boot(context.Background(), nil)
+	boot, err := secrets.Boot(context.Background(), secrets.Request{secrets.Database: secrets.Required})
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
