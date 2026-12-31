@@ -70,19 +70,47 @@ for p in $ALL_PATHS; do
 done
 check "$ROLE can't write secrets" denied "$LOGIN && bao write -f secret/data/check-write"
 check "$ROLE can't list secrets" denied "$LOGIN && bao list secret/metadata"
+IN_LOGIN='export BAO_ADDR=https://127.0.0.1:8200 BAO_CACERT=/openbao/tls/ca.crt && export BAO_TOKEN=$(bao write -field=token auth/approle/login role_id=microvault-$1 secret_id=@/run/secrets/openbao_$1_secret_id)'
+# caps <role> <path>: the role's capabilities on path, from inside the
+# container. Reports only; nothing is written.
+caps() {
+  docker exec "$CONTAINER" sh -c "set -- $1; $IN_LOGIN && bao token capabilities $2" 2>/dev/null
+}
+# cap_check <role> <description> <path> <deny|allow>
+cap_check() {
+  got=$(caps "$1" "$3") || got=error
+  case $4:$got in
+    deny:deny | allow:*update*) echo "pass: $2" ;;
+    *)
+      echo "FAIL: $2 (capabilities: $got)"
+      failures=$((failures + 1))
+      ;;
+  esac
+}
 if docker exec "$CONTAINER" test -s /run/secrets/openbao_operator_secret_id; then
-  OP_LOGIN='export BAO_ADDR=https://127.0.0.1:8200 BAO_CACERT=/openbao/tls/ca.crt && export BAO_TOKEN=$(bao write -field=token auth/approle/login role_id=microvault-operator secret_id=@/run/secrets/openbao_operator_secret_id)'
-  if ! docker exec "$CONTAINER" sh -c "$OP_LOGIN && bao token lookup" >/dev/null 2>&1; then
+  if ! docker exec "$CONTAINER" sh -c "set -- operator; $IN_LOGIN && bao token lookup" >/dev/null 2>&1; then
     echo "FAIL: operator can't log in inside the container"
     failures=$((failures + 1))
-  elif docker exec "$CONTAINER" sh -c "$OP_LOGIN && bao read secret/data/platform" >/dev/null 2>&1; then
+  elif docker exec "$CONTAINER" sh -c "set -- operator; $IN_LOGIN && bao read secret/data/platform" >/dev/null 2>&1; then
     echo "FAIL: operator can read secret values"
     failures=$((failures + 1))
   else
     echo "pass: operator can't read secret values"
   fi
+  cap_check operator "operator can't change policies" sys/policies/acl/operator deny
+  cap_check operator "operator can't mint secret IDs for $ROLE" "auth/approle/role/$ROLE/secret-id" deny
+  cap_check operator "operator can't set secret IDs for $ROLE" "auth/approle/role/$ROLE/custom-secret-id" deny
+  cap_check operator "operator can't change role IDs" "auth/approle/role/$ROLE/role-id" deny
+  cap_check operator "operator can't restore snapshots" sys/storage/raft/snapshot-force deny
+  cap_check operator "operator can't sign" "transit/sign/$FIRST" deny
+fi
+if docker exec "$CONTAINER" test -s /run/secrets/openbao_config_secret_id; then
+  cap_check config "config can change policies" sys/policies/acl/check allow
+  cap_check config "config can set secret IDs" "auth/approle/role/$ROLE/custom-secret-id" allow
+  cap_check config "config can't sign directly" "transit/sign/$FIRST" deny
 fi
 check "operator refused from the network" denied "bao write auth/approle/login role_id=microvault-operator secret_id=anything"
+check "config refused from the network" denied "bao write auth/approle/login role_id=microvault-config secret_id=anything"
 check "root token is gone" denied "BAO_TOKEN=root bao token lookup"
 
 echo "$failures failure(s)"

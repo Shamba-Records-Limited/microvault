@@ -17,7 +17,8 @@ COPY --chown=0:0 deploy/openbao/config/server.hcl /openbao/config/server.hcl
 COPY --chown=0:0 deploy/openbao/policies/ /openbao/policies/
 COPY --chown=0:0 deploy/openbao/secrets.d/ /openbao/secrets.d/
 COPY --chown=0:0 deploy/openbao/scripts/snapshot.sh deploy/openbao/scripts/import-keys.sh \
-     deploy/openbao/scripts/put-secrets.sh deploy/openbao/scripts/apply-config.sh /usr/local/bin/
+     deploy/openbao/scripts/put-secrets.sh deploy/openbao/scripts/apply-config.sh \
+     deploy/openbao/scripts/rotate-secret-id.sh /usr/local/bin/
 COPY --chown=0:0 --from=build /out/openbao-import /usr/local/bin/openbao-import
 RUN --mount=type=bind,source=deploy/openbao,target=/tmp/src \
     sh /tmp/src/scripts/assemble-init.sh /tmp/src/init /openbao/config/initialize.hcl
