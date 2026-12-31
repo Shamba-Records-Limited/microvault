@@ -52,7 +52,7 @@ for spec in "$@"; do
   roleKeys=${rest%%:*}
   rolePaths=""
   case $rest in *:*) rolePaths=${rest#*:} ;; esac
-  echo "$role $roleKeys $rolePaths" >> "$WORK/roles"
+  echo "$role ${roleKeys:--} ${rolePaths:--}" >> "$WORK/roles"
   for k in $(echo "$roleKeys" | tr ',' ' '); do
     case " $keys " in *" $k "*) ;; *) keys="$keys $k" ;; esac
   done
@@ -103,6 +103,8 @@ done
 
 failed=0
 while read -r role roleKeys rolePaths; do
+  [ "$roleKeys" = - ] && roleKeys=""
+  [ "$rolePaths" = - ] && rolePaths=""
   secret=$(docker exec "$ID" cat "/run/secrets/openbao_$(echo "$role" | tr - _)_secret_id" < /dev/null)
   # shellcheck disable=SC2046
   sh "$HERE/check-deployment.sh" "$ID" "$ID" "$role" "$secret" $(echo "$roleKeys" | tr ',' ' ') \

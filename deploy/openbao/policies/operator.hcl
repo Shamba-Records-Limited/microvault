@@ -1,5 +1,5 @@
-# Import keys, write application secrets, manage policies and app secret
-# IDs, take and restore snapshots. Never sign, export or delete keys, and
+# Import keys, write application secrets, manage policies, app roles and
+# their secret IDs, take and restore snapshots. Never sign, export or delete keys, and
 # never read secret values back.
 path "transit/wrapping_key" {
   capabilities = ["read"]
@@ -15,6 +15,12 @@ path "transit/keys" {
 }
 path "sys/policies/acl/*" {
   capabilities = ["read", "list", "update"]
+}
+path "auth/approle/role/+" {
+  capabilities = ["read", "create", "update"]
+}
+path "auth/approle/role/+/role-id" {
+  capabilities = ["update"]
 }
 path "auth/approle/role/+/secret-id" {
   capabilities = ["update"]

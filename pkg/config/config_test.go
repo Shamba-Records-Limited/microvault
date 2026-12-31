@@ -1,7 +1,11 @@
 package config
 
 import (
+	"net/url"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Shamba-Records-Limited/microvault/pkg/loanref"
 )
@@ -131,4 +135,70 @@ func TestNew_LoanReferencePrefixValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPostgresConfig_DSN(t *testing.T) {
+	tests := []struct {
+		name     string
+		password string
+		want     string
+	}{
+		{name: "plain", password: "abc123", want: "password=abc123 "},
+		{name: "space and quote", password: `a b'c\d`, want: `password='a b\'c\\d' `},
+		{name: "empty", password: "", want: "password='' "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := PostgresConfig{Host: "db", User: "u", Password: tt.password, DBName: "n", Port: "5432", SSLMode: "disable", TimeZone: "UTC"}
+			assert.Contains(t, c.DSN(), tt.want)
+		})
+	}
+}
+
+func TestPostgresConfig_MigrationURL(t *testing.T) {
+	c := PostgresConfig{Host: "db", User: "owner", Password: "p@ss/w#rd", DBName: "n", Port: "5432", SSLMode: "disable"}
+	u, err := url.Parse(c.MigrationURL("app_schema_migrations"))
+	require.NoError(t, err)
+	pw, _ := u.User.Password()
+	assert.Equal(t, "p@ss/w#rd", pw)
+	assert.Equal(t, "owner", u.User.Username())
+	assert.Equal(t, "db:5432", u.Host)
+	assert.Equal(t, "/n", u.Path)
+	assert.Equal(t, "app_schema_migrations", u.Query().Get("x-migrations-table"))
+
+	u, err = url.Parse(c.MigrationURL(""))
+	require.NoError(t, err)
+	assert.False(t, u.Query().Has("x-migrations-table"))
+}
+
+func TestPostgresConfig_ForMigrations(t *testing.T) {
+	app := PostgresConfig{User: "app", Password: "apppw"}
+	got := app.ForMigrations()
+	assert.Equal(t, "app", got.User, "no owner login: migrations use the app login")
+	assert.Equal(t, "apppw", got.Password)
+
+	withOwner := PostgresConfig{User: "app", Password: "apppw", MigrateUser: "owner", MigratePassword: "ownerpw"}
+	got = withOwner.ForMigrations()
+	assert.Equal(t, "owner", got.User)
+	assert.Equal(t, "ownerpw", got.Password)
+	assert.Empty(t, got.MigrateUser)
+	assert.Equal(t, "app", withOwner.User, "the receiver is not changed")
+}
+
+func TestNew_MigrateLoginReplacesAppPassword(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("DB_PASSWORD", "")
+	_, err := New()
+	require.ErrorContains(t, err, "DB_PASSWORD")
+
+	t.Setenv("DB_MIGRATE_USER", "owner")
+	_, err = New()
+	require.ErrorContains(t, err, "DB_MIGRATE_PASSWORD")
+
+	t.Setenv("DB_MIGRATE_PASSWORD", "ownerpw")
+	cfg, err := New()
+	require.NoError(t, err)
+	m := cfg.Postgres.ForMigrations()
+	assert.Equal(t, "owner", m.User)
+	assert.Equal(t, "ownerpw", m.Password)
 }

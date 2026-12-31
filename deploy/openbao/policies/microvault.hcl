@@ -17,6 +17,9 @@ path "transit/sign/server" {
 path "secret/data/platform" {
   capabilities = ["read"]
 }
+path "secret/data/database" {
+  capabilities = ["read"]
+}
 path "secret/data/yellowcard" {
   capabilities = ["read"]
 }

@@ -70,6 +70,7 @@ func main() {
 	bootCtx, bootCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	boot, err := secrets.Boot(bootCtx, secrets.Request{
 		secrets.Platform:       secrets.Required,
+		secrets.Database:       secrets.Required,
 		secrets.YellowCard:     secrets.Required,
 		secrets.AfricasTalking: secrets.IfPresent,
 		secrets.MobileSasa:     secrets.IfPresent,

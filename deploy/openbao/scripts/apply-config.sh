@@ -1,7 +1,7 @@
 #!/bin/sh
-# Brings an instance initialised by an older image up to date: mounts KV v2
-# at secret/ if it is missing and reloads every policy from
-# /openbao/policies. Run inside the openbao container as the operator:
+# Brings an instance initialised by an older image up to date: reloads every
+# policy from /openbao/policies, creates app roles added since, and mounts
+# KV v2 at secret/ if it is missing. Run inside the openbao container as the operator:
 #   docker exec -it <container> apply-config.sh
 # Safe to run more than once.
 set -eu
@@ -27,6 +27,24 @@ for f in /openbao/policies/*.hcl; do
   [ "$name" = operator ] && continue
   bao policy write "$name" "$f" >/dev/null
   echo "policy $name reloaded"
+done
+# An app role added after the first start: create it when its policy and
+# its secret-ID file are both present.
+for f in /run/secrets/openbao_*_secret_id; do
+  [ -s "$f" ] || continue
+  name=$(basename "$f" _secret_id)
+  name=${name#openbao_}
+  role=$(echo "$name" | tr _ -)
+  case $role in operator | snapshot) continue ;; esac
+  [ -f "/openbao/policies/$role.hcl" ] || continue
+  if bao read "auth/approle/role/$role" >/dev/null 2>&1; then
+    echo "role $role exists"
+    continue
+  fi
+  bao write "auth/approle/role/$role" token_policies="$role" token_ttl=1h token_max_ttl=1h secret_id_ttl=0 >/dev/null
+  bao write "auth/approle/role/$role/role-id" role_id="$role" >/dev/null
+  bao write "auth/approle/role/$role/custom-secret-id" secret_id=@"$f" >/dev/null
+  echo "role $role created"
 done
 if bao read sys/mounts/secret >/dev/null 2>&1; then
   echo "secret/ already mounted"
