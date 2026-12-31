@@ -40,6 +40,7 @@ RUN apk add --no-cache openssl >/dev/null \
  && cp -p /etc/microvault/openbao/seal.key /run/secrets/openbao_seal_key \
  && cp -p /etc/microvault/openbao/snapshot-secret-id /run/secrets/openbao_snapshot_secret_id \
  && cp -p /etc/microvault/openbao/operator-secret-id /run/secrets/openbao_operator_secret_id \
+ && cp -p /etc/microvault/openbao/config-secret-id /run/secrets/openbao_config_secret_id \
  && for r in $APP_ROLES; do cp -p /etc/microvault/openbao/\$r-secret-id /run/secrets/openbao_\$(echo \$r | tr - _)_secret_id; done \
  && cp -p /etc/microvault/openbao/tls/* /openbao/tls/
 DOCKERFILE

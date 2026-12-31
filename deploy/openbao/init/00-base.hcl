@@ -71,8 +71,8 @@ request "snapshot-secret-id" {
   }
 }
 
-# Break-glass operator: imports keys and changes policies, only from inside
-# the container, with a secret ID kept offline after the first start.
+# Day-to-day operator: imports keys and writes secrets, only from inside the
+# container, with a secret ID kept offline after the first start.
 request "operator-policy" {
   operation = "update"
   path      = "sys/policies/acl/operator"
@@ -111,6 +111,50 @@ request "operator-secret-id" {
       eval_type   = "string"
       eval_source = "file"
       path        = "/run/secrets/openbao_operator_secret_id"
+    }
+  }
+}
+
+# Break-glass config: policies, roles and secret IDs. Root-equivalent, only
+# from inside the container, with a secret ID kept offline.
+request "config-policy" {
+  operation = "update"
+  path      = "sys/policies/acl/config"
+  data = {
+    policy = {
+      eval_type   = "string"
+      eval_source = "file"
+      path        = "/openbao/policies/config.hcl"
+    }
+  }
+}
+request "config-role" {
+  operation = "update"
+  path      = "auth/approle/role/config"
+  data = {
+    token_policies        = "config"
+    token_ttl             = "15m"
+    token_max_ttl         = "1h"
+    secret_id_ttl         = "0"
+    secret_id_bound_cidrs = "127.0.0.1/32"
+    token_bound_cidrs     = "127.0.0.1/32"
+  }
+}
+request "config-role-id" {
+  operation = "update"
+  path      = "auth/approle/role/config/role-id"
+  data = {
+    role_id = "microvault-config"
+  }
+}
+request "config-secret-id" {
+  operation = "update"
+  path      = "auth/approle/role/config/custom-secret-id"
+  data = {
+    secret_id = {
+      eval_type   = "string"
+      eval_source = "file"
+      path        = "/run/secrets/openbao_config_secret_id"
     }
   }
 }

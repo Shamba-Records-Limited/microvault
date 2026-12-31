@@ -10,9 +10,12 @@
 #                         a private CA and the server's certificate. ca.key
 #                         stays in dir/ca, root-only, to renew.
 #   snapshot-secret-id    the snapshot job's AppRole secret ID.
-#   operator-secret-id    the operator's secret ID. Copy it offline, then
-#                         empty the file once the first start has succeeded:
-#                         `: > operator-secret-id`.
+#   operator-secret-id    the operator's secret ID (import keys, write
+#                         secrets).
+#   config-secret-id      the config role's secret ID (policies, roles,
+#                         secret IDs; root-equivalent).
+#                         Copy both offline, then empty both files once the
+#                         first start has succeeded: `: > operator-secret-id`.
 #
 #   <role>-secret-id      one per app role in APP_ROLES (default microvault).
 #                         Mount each into the openbao container and into that
@@ -34,7 +37,7 @@ fi
 
 for role in $APP_ROLES; do
   case $role in
-    snapshot | operator | *[!a-z0-9-]*)
+    snapshot | operator | config | *[!a-z0-9-]*)
       echo "Invalid app role: $role" >&2
       exit 1
       ;;
@@ -47,6 +50,7 @@ mkdir -p "$DIR/tls" "$DIR/ca" "$BACKUPS"
 openssl rand -out "$DIR/seal.key" 32
 openssl rand -hex 32 | tr -d '\n' > "$DIR/snapshot-secret-id"
 openssl rand -hex 32 | tr -d '\n' > "$DIR/operator-secret-id"
+openssl rand -hex 32 | tr -d '\n' > "$DIR/config-secret-id"
 for role in $APP_ROLES; do
   openssl rand -hex 32 | tr -d '\n' > "$DIR/$role-secret-id"
   chown "$OWNER" "$DIR/$role-secret-id"
@@ -75,11 +79,11 @@ openssl x509 -req -in "$DIR/ca/server.csr" -days 825 \
   -extfile "$DIR/ca/server.ext" -out "$DIR/tls/server.crt" 2>/dev/null
 
 chown -R "$OWNER" "$DIR/tls" "$DIR/seal.key" "$DIR/snapshot-secret-id" \
-  "$DIR/operator-secret-id" "$BACKUPS"
+  "$DIR/operator-secret-id" "$DIR/config-secret-id" "$BACKUPS"
 chmod 0400 "$DIR/seal.key" "$DIR/snapshot-secret-id" \
-  "$DIR/operator-secret-id" "$DIR/tls/server.key"
+  "$DIR/operator-secret-id" "$DIR/config-secret-id" "$DIR/tls/server.key"
 chmod 0444 "$DIR/tls/ca.crt" "$DIR/tls/server.crt"
 chmod 0755 "$DIR" "$DIR/tls"
 chmod 0700 "$DIR/ca" "$BACKUPS"
 
-echo "Created $DIR. Copy seal.key and operator-secret-id offline now."
+echo "Created $DIR. Copy seal.key, operator-secret-id and config-secret-id offline now."

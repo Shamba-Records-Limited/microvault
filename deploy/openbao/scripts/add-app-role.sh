@@ -4,6 +4,9 @@
 #   sudo add-app-role.sh <role> [dir]
 # Then mount the file into the openbao container and the role's app, deploy,
 # and run apply-config.sh inside the openbao container to create the role.
+# The role config is the break-glass role on a host set up before it existed:
+# mount its file into the openbao container only, run apply-config.sh, copy
+# the file offline and empty it.
 # Refuses to replace an existing file.
 set -eu
 
@@ -30,4 +33,8 @@ umask 077
 openssl rand -hex 32 | tr -d '\n' > "$DIR/$ROLE-secret-id"
 chown "$OWNER" "$DIR/$ROLE-secret-id"
 chmod 0400 "$DIR/$ROLE-secret-id"
-echo "Created $DIR/$ROLE-secret-id."
+if [ "$ROLE" = config ]; then
+  echo "Created $DIR/$ROLE-secret-id. Copy it offline, and empty it once apply-config.sh has run."
+else
+  echo "Created $DIR/$ROLE-secret-id."
+fi
