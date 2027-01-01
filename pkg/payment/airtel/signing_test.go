@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
@@ -16,7 +17,7 @@ import (
 func testKeyPair(t *testing.T) (key *rsa.PrivateKey, publicPEM string) {
 	t.Helper()
 
-	key, err := rsa.GenerateKey(rand.Reader, 1024)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
@@ -221,8 +222,7 @@ func TestEncryptPIN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sealed PIN is not base64: %v", err)
 	}
-	//nolint:staticcheck // SA1019: unseals what EncryptPIN sealed with PKCS #1 v1.5.
-	plaintext, err := rsa.DecryptPKCS1v15(nil, key, raw)
+	plaintext, err := rsa.DecryptOAEP(sha256.New(), nil, key, raw, nil)
 	if err != nil {
 		t.Fatalf("sealed PIN does not decrypt: %v", err)
 	}
@@ -235,6 +235,15 @@ func TestEncryptPIN(t *testing.T) {
 	}
 	if _, err := EncryptPIN("1234", nil); err == nil {
 		t.Fatal("encrypting without a key must be refused")
+	}
+
+	//nolint:gosec // G403: a deliberately undersized key, to prove it is refused.
+	small, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	if _, err := EncryptPIN("1234", &small.PublicKey); err == nil {
+		t.Fatal("a key below 2048 bits must be refused")
 	}
 }
 

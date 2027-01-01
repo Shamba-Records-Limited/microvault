@@ -1206,7 +1206,7 @@ func NewWith(getenv func(string) string) (*Config, error) {
 		}
 	}
 
-	redisDBNum, err := envNonNegativeInt64("REDIS_DB_NUMBER")
+	redisDBNum, err := envNonNegativeInt("REDIS_DB_NUMBER")
 	if err != nil {
 		return nil, err
 	}
@@ -1317,17 +1317,17 @@ func NewWith(getenv func(string) string) (*Config, error) {
 		return nil, fmt.Errorf("error parsing multi-sig enablement: %w", err)
 	}
 
-	multiSigLowThreshold, err := strconv.Atoi(os.Getenv("MULTI_SIG_LOW_THRESHOLD"))
+	multiSigLowThreshold, err := strconv.ParseUint(os.Getenv("MULTI_SIG_LOW_THRESHOLD"), 10, 8)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing multi-sig low threshold: %w", err)
 	}
 
-	multiSigMediumThreshold, err := strconv.Atoi(os.Getenv("MULTI_SIG_MEDIUM_THRESHOLD"))
+	multiSigMediumThreshold, err := strconv.ParseUint(os.Getenv("MULTI_SIG_MEDIUM_THRESHOLD"), 10, 8)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing multi-sig medium threshold: %w", err)
 	}
 
-	multiSigHighThreshold, err := strconv.Atoi(os.Getenv("MULTI_SIG_HIGH_THRESHOLD"))
+	multiSigHighThreshold, err := strconv.ParseUint(os.Getenv("MULTI_SIG_HIGH_THRESHOLD"), 10, 8)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing multi-sig high threshold: %w", err)
 	}
@@ -1464,7 +1464,7 @@ func NewWith(getenv func(string) string) (*Config, error) {
 			Host:           redisHost,
 			Port:           redisPort,
 			Password:       redisPassword,
-			DBNumber:       int(redisDBNum),
+			DBNumber:       redisDBNum,
 			IdempotencyTTL: idempotencyTTL,
 		},
 		Server: ServerConfig{
@@ -1748,6 +1748,19 @@ func splitEnv(key, sep string) []string {
 		}
 	}
 	return out
+}
+
+// envNonNegativeInt reads a bare non-negative integer, zero when unset.
+func envNonNegativeInt(key string) (int, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("error parsing %s: expected a non-negative integer, got %q", key, raw)
+	}
+	return n, nil
 }
 
 // envNonNegativeInt64 reads a bare non-negative integer, zero when unset.

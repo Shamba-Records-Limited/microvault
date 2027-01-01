@@ -61,7 +61,7 @@ func (s *Stub) routeExpress() {
 			return
 		}
 
-		shortcode, err := strconv.ParseUint(req.BusinessShortCode, 10, 64)
+		shortcode, err := strconv.ParseUint(req.BusinessShortCode, 10, 0)
 		if err != nil || shortcode == 0 {
 			writeAPIError(w, http.StatusBadRequest, "400.002.02", "Bad Request - Invalid BusinessShortCode")
 			return

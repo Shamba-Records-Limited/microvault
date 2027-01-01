@@ -24,7 +24,7 @@ func (s *Stub) routePull() {
 			writeAPIError(w, http.StatusBadRequest, "400.002.05", "Invalid Request Payload")
 			return
 		}
-		shortcode, err := strconv.ParseUint(req.ShortCode, 10, 64)
+		shortcode, err := strconv.ParseUint(req.ShortCode, 10, 0)
 		if err != nil || shortcode == 0 {
 			writeAPIError(w, http.StatusBadRequest, "400.001", "Invalid ShortCode")
 			return
@@ -60,7 +60,7 @@ func (s *Stub) routePull() {
 			writeAPIError(w, http.StatusBadRequest, "400.002.05", "Invalid Request Payload")
 			return
 		}
-		shortcode, _ := strconv.ParseUint(req.ShortCode, 10, 64)
+		shortcode, _ := strconv.ParseUint(req.ShortCode, 10, 0)
 		offset, _ := strconv.Atoi(req.OffSetValue)
 
 		s.mu.Lock()

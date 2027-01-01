@@ -75,3 +75,20 @@ func TestFonbnkBaseURLRequiredInProduction(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "https://api.fonbnk.com", cfg.Payments.Fonbnk.BaseURL)
 }
+
+func TestMultiSigThresholdsRejectOutOfRange(t *testing.T) {
+	keys := []string{"MULTI_SIG_LOW_THRESHOLD", "MULTI_SIG_MEDIUM_THRESHOLD", "MULTI_SIG_HIGH_THRESHOLD"}
+	values := []string{"-1", "256", "4294967297"}
+	for _, key := range keys {
+		for _, value := range values {
+			t.Run(key+"="+value, func(t *testing.T) {
+				setRequiredEnv(t)
+				t.Setenv(key, value)
+
+				_, err := New()
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "multi-sig")
+			})
+		}
+	}
+}
