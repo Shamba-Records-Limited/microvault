@@ -120,14 +120,12 @@ func (s *Stub) routeKeys() {
 	})
 }
 
-// sharedKeyPair builds the RSA pair the stub signs and unseals with. 1024
-// bits, matching what Airtel documents, so a client that assumes a larger
-// modulus fails here.
+// sharedKeyPair builds the 2048-bit RSA pair the stub signs and unseals with,
+// the size Airtel publishes for Encryption v2.0.
 func sharedKeyPair(t testing.TB) (key *rsa.PrivateKey, publicPEM string) {
 	t.Helper()
 
-	//nolint:gosec // G403: 1024 bits is what Airtel's own key length specifies; this is a test double for it.
-	key, err := rsa.GenerateKey(rand.Reader, 1024)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("airtelstub: generate rsa key: %v", err)
 	}

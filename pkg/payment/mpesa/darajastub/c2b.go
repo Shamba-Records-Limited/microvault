@@ -39,7 +39,7 @@ func (s *Stub) routeC2B() {
 			return
 		}
 
-		shortcode, err := strconv.ParseUint(req.ShortCode, 10, 64)
+		shortcode, err := strconv.ParseUint(req.ShortCode, 10, 0)
 		if err != nil || shortcode == 0 {
 			writeAPIError(w, http.StatusBadRequest, "400.002.02", "Bad Request - Invalid ShortCode")
 			return
@@ -95,7 +95,7 @@ func (s *Stub) routeC2B() {
 			writeAPIError(w, http.StatusBadRequest, "400.002.05", "Invalid Request Payload")
 			return
 		}
-		shortcode, _ := strconv.ParseUint(req.ShortCode, 10, 64)
+		shortcode, _ := strconv.ParseUint(req.ShortCode, 10, 0)
 		amount, err := strconv.ParseInt(req.Amount, 10, 64)
 		if err != nil || amount <= 0 {
 			writeAPIError(w, http.StatusBadRequest, "400.002.02", "Bad Request - Invalid Amount")

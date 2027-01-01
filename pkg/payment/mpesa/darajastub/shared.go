@@ -152,7 +152,7 @@ func (s *Stub) routeShared() {
 		}
 		originator, conversation := ack(w)
 
-		shortcode, _ := strconv.ParseUint(req.PartyA, 10, 64)
+		shortcode, _ := strconv.ParseUint(req.PartyA, 10, 0)
 		encoded := fmt.Sprintf("Working Account|KES|%s|0.00|0.00|0.00&Utility Account|KES|%s|0.00|0.00|0.00&Charges Paid Account|KES|%s|0.00|0.00|0.00",
 			formatBalance(s.ledger.get(uint(shortcode), AccountWorking)),
 			formatBalance(s.ledger.get(uint(shortcode), AccountUtility)),
@@ -177,7 +177,7 @@ func (s *Stub) routeShared() {
 		}
 		originator, conversation := ack(w)
 
-		shortcode, _ := strconv.ParseUint(req.ReceiverParty, 10, 64)
+		shortcode, _ := strconv.ParseUint(req.ReceiverParty, 10, 0)
 		amount, _ := strconv.ParseInt(req.Amount, 10, 64)
 		minor := amount * 100
 
